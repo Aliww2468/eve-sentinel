@@ -3,8 +3,11 @@ __pycache__/
 *.pyc
 .pytest_cache/
 data/config.json
+data/announcements_cache.json
+data/mod_configs/
 data/crash.log
 data/sounds/*.wav
+.agents/
 build/
 dist/
 release/

@@ -44,6 +44,7 @@ class AlertSeverity(str, Enum):
 class AlertSource(str, Enum):
     INTEL_LOG = "intel_log"
     LOCAL_VISION = "local_vision"
+    MOD = "mod"
     SYSTEM = "system"
 
 

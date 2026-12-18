@@ -27,6 +27,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
 
 from ..core.starmap import SolarSystem, StarMap
 from ..models import AlertEvent, AlertSeverity, AlertSource, CharacterLocation
+from .styles import DEFAULT_THEME_KEY, get_theme_palette, make_smooth_font, normalize_theme_key
 
 # Official-style EVE security palette (rounded to 1 decimal)
 SEC_COLORS: list[tuple[float, str]] = [
@@ -128,6 +129,7 @@ class TacticalStarmapWidget(QWidget):
         self._locations: list[CharacterLocation] = []
         self._threats: dict[int, ThreatMarker] = {}
         self._vision_lines: list[tuple[str, str]] = []
+        self._mod_hud_lines: list[tuple[str, str]] = []
         self._running = True
         self._muted = False
         self._guard_mode = False
@@ -154,7 +156,7 @@ class TacticalStarmapWidget(QWidget):
         self._hud_hidden_all = False
         self._hud_status_toggle_rect = QRectF()
         self._hud_threats_toggle_rect = QRectF()
-        self._ui_theme = "modern"
+        self._ui_theme = DEFAULT_THEME_KEY
         self._ui_font_family = "Microsoft YaHei UI"
         self._code_font_family = "Bahnschrift"
         self._ui_font_size = 13
@@ -266,38 +268,42 @@ class TacticalStarmapWidget(QWidget):
     def _region_name(self, s: SolarSystem) -> str:
         return s.display_region(self._name_lang)
 
+    def _theme_palette(self) -> dict[str, object]:
+        return get_theme_palette(self._ui_theme)
+
+    def _make_hidpi_pixmap(self, width: int, height: int) -> QPixmap:
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pix = QPixmap(max(1, int(round(width * dpr))), max(1, int(round(height * dpr))))
+        pix.setDevicePixelRatio(dpr)
+        return pix
+
     def _card_font(self, text: str, pixel_size: float, bold: bool = False) -> QFont:
         if text.isascii():
             return self._code_font(pixel_size, bold=bold)
-        f = QFont(self._ui_font_family)
-        f.setPixelSize(max(9, int(round(pixel_size))))
-        f.setBold(bold)
-        return f
+        return make_smooth_font(self._ui_font_family, int(round(pixel_size)), bold=bold)
 
     def set_visual_theme(
         self,
-        theme: str = "modern",
+        theme: str = DEFAULT_THEME_KEY,
         ui_font: str = "Microsoft YaHei UI",
         code_font: str = "Bahnschrift",
         font_size: int = 13,
     ) -> None:
-        self._ui_theme = theme if theme in ("modern", "glass", "photon") else "modern"
+        self._ui_theme = normalize_theme_key(theme)
         self._ui_font_family = ui_font or "Microsoft YaHei UI"
         self._code_font_family = code_font or "Bahnschrift"
         self._ui_font_size = max(11, min(18, int(font_size)))
+        self._bg_cache = None
+        self._static_smt_cache = None
+        self._hud_status_cache = None
+        self._legend_cache = None
         self.update()
 
     def _ui_font(self, delta: float = 0.0, bold: bool = False) -> QFont:
-        f = QFont(self._ui_font_family)
-        f.setPixelSize(max(9, int(round(self._ui_font_size + delta))))
-        f.setBold(bold)
-        return f
+        return make_smooth_font(self._ui_font_family, int(round(self._ui_font_size + delta)), bold=bold)
 
     def _code_font(self, pixel_size: float, bold: bool = False) -> QFont:
-        f = QFont(self._code_font_family)
-        f.setPixelSize(max(9, int(round(pixel_size))))
-        f.setBold(bold)
-        return f
+        return make_smooth_font(self._code_font_family, int(round(pixel_size)), bold=bold)
     def set_primary_character(self, character_name: str, center_now: bool = True) -> None:
         """Select which tracked character anchors the starmap (`""` = most recently moved)."""
         self._primary_character = (character_name or "").strip()
@@ -343,6 +349,14 @@ class TacticalStarmapWidget(QWidget):
         if new_lines == self._vision_lines:
             return
         self._vision_lines = new_lines
+        self.update()
+
+    def set_mod_hud_lines(self, lines: list[tuple[str, str]]) -> None:
+        """Lines of (text, hex_color) contributed by enabled Mods."""
+        new_lines = list(lines)
+        if new_lines == self._mod_hud_lines:
+            return
+        self._mod_hud_lines = new_lines
         self.update()
 
     def set_notify_line(self, text: str, color: str) -> None:
@@ -1036,16 +1050,19 @@ class TacticalStarmapWidget(QWidget):
         step = 48
         ox = int(self._pan.x()) % step
         oy = int(self._pan.y()) % step
-        key = (w, h, ox, oy, self._ui_theme)
+        dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
+        key = (w, h, ox, oy, self._ui_theme, dpr)
         if self._bg_cache is None or self._bg_cache_key != key:
-            pix = QPixmap(w, h)
+            t = self._theme_palette()
+            pix = self._make_hidpi_pixmap(w, h)
             bp = QPainter(pix)
             r = QRectF(0, 0, w, h)
             grad = QRadialGradient(r.center(), max(w, h) * 0.75)
-            grad.setColorAt(0.0, QColor("#0d1a2b"))
-            grad.setColorAt(1.0, QColor("#05080d"))
+            grad.setColorAt(0.0, QColor(str(t["map_bg_inner"])))
+            grad.setColorAt(1.0, QColor(str(t["map_bg_outer"])))
             bp.fillRect(r, QBrush(grad))
-            bp.setPen(QPen(QColor(56, 189, 248, 14), 1))
+            gr, gg, gb, ga = t["map_grid"]
+            bp.setPen(QPen(QColor(int(gr), int(gg), int(gb), int(ga)), 1))
             x = ox
             while x < w:
                 bp.drawLine(x, 0, x, h)
@@ -1055,20 +1072,18 @@ class TacticalStarmapWidget(QWidget):
                 bp.drawLine(0, y, w, y)
                 y += step
             bp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            bp.setPen(QPen(QColor("#1e2d40"), 1))
+            bp.setPen(QPen(QColor(str(t["border"])), 1))
             bp.setBrush(Qt.BrushStyle.NoBrush)
-            frame_r = 12 if self._ui_theme == "glass" else (10 if self._ui_theme == "modern" else 6)
-            bp.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), frame_r, frame_r)
+            bp.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
             bp.end()
             self._bg_cache = pix
             self._bg_cache_key = key
         p.drawPixmap(0, 0, self._bg_cache)
 
     def _paint_empty_hint(self, p: QPainter) -> None:
-        p.setPen(QColor("#64748b"))
-        f = QFont(self.font())
-        f.setPointSizeF(f.pointSizeF() + 2)
-        p.setFont(f)
+        t = self._theme_palette()
+        p.setPen(QColor(str(t["text_muted"])))
+        p.setFont(self._ui_font(delta=2.0, bold=False))
         p.drawText(
             QRectF(self.rect()),
             Qt.AlignmentFlag.AlignCenter,
@@ -1078,14 +1093,16 @@ class TacticalStarmapWidget(QWidget):
         p.setFont(self.font())
 
     def _paint_edges(self, p: QPainter) -> None:
+        t = self._theme_palette()
+        edge_col = str(t["map_edge"])
         for a, b in self._edges:
             pa, pb = self._screen_pos(a), self._screen_pos(b)
             if pa is None or pb is None:
                 continue
             sa, sb = self._starmap.get(a), self._starmap.get(b)
             cross_region = sa is not None and sb is not None and sa.region_id != sb.region_id
-            color = QColor("#7c3aed") if cross_region else QColor("#33506f")
-            color.setAlpha(150 if cross_region else 170)
+            color = QColor("#8b5cf6") if cross_region else QColor(edge_col)
+            color.setAlpha(155 if cross_region else 175)
             pen = QPen(color, 1.4)
             if cross_region:
                 pen.setStyle(Qt.PenStyle.DashLine)
@@ -1122,10 +1139,12 @@ class TacticalStarmapWidget(QWidget):
         w, h = self.width(), self.height()
         if w <= 0 or h <= 0:
             return []
+        dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
         dynamic_ids = own_ids | set(self._threats.keys())
         key = (
             w,
             h,
+            dpr,
             round(self._pan.x(), 1),
             round(self._pan.y(), 1),
             round(self._zoom, 4),
@@ -1141,7 +1160,7 @@ class TacticalStarmapWidget(QWidget):
             round(self._hud_reserved_top, 1),
         )
         if self._static_smt_cache is None or self._static_smt_cache_key != key:
-            pix = QPixmap(w, h)
+            pix = self._make_hidpi_pixmap(w, h)
             bp = QPainter(pix)
             bp.setRenderHint(QPainter.RenderHint.Antialiasing)
             bp.setRenderHint(QPainter.RenderHint.TextAntialiasing)
@@ -1158,13 +1177,21 @@ class TacticalStarmapWidget(QWidget):
     def _paint_smt_static_cards(self, p: QPainter, dynamic_ids: set[int]) -> list[QRectF]:
         cw, ch = self._smt_card_size()
         hw, hh = cw / 2.0, ch / 2.0
-        is_glass = self._ui_theme == "glass"
-        is_modern = self._ui_theme == "modern"
-        card_r = (ch / 2.0) if is_glass else (8.0 if is_modern else 5.0)
+        t = self._theme_palette()
+        is_light = bool(t["is_light"])
+        card_r = 8.0
         code_px = max(10.0, min(14.0, ch * 0.54))
         name_font = self._code_font(code_px, bold=False)
         fm_name = QFontMetrics(name_font)
         occupied: list[QRectF] = []
+
+        ext_bg = QColor("#f3e8ff") if is_light else QColor("#1f183b")
+        ext_fg = QColor("#6d28d9") if is_light else QColor("#c4b5fd")
+        card_bg = QColor(str(t["map_card_bg"]))
+        card_border = str(t["map_card_border"])
+        card_near = str(t["map_card_near"])
+        card_fg = QColor(str(t["map_card_text"]))
+        sel_ring = QColor("#0f172a") if is_light else QColor("#f8fafc")
 
         for sid in self._visible_ids:
             if sid in dynamic_ids:
@@ -1178,45 +1205,25 @@ class TacticalStarmapWidget(QWidget):
             rect = QRectF(sp.x() - hw, sp.y() - hh, cw, ch)
             occupied.append(rect.adjusted(-2, -2, 2, 2))
 
-            if is_glass:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(0, 0, 0, 105))
-                p.drawRoundedRect(rect.translated(0, 2.5), card_r, card_r)
-
             dist = self._distances.get(sid)
             if is_ext:
-                top_c, bot_c = QColor("#1f183b"), QColor("#151129")
-                border_pen = QPen(QColor("#8b5cf6"), 1.3, Qt.PenStyle.DashLine)
+                p.setPen(QPen(QColor("#8b5cf6"), 1.3, Qt.PenStyle.DashLine))
+                p.setBrush(ext_bg)
             else:
-                top_c = QColor("#18273c") if is_glass else QColor("#121d2d")
-                bot_c = QColor("#101b2c") if is_glass else QColor("#121d2d")
-                bcol = "#38bdf8" if (dist is not None and dist <= 2) else ("#455f7d" if is_modern else "#2e4663")
-                border_pen = QPen(QColor(bcol), 1.4 if (dist is not None and dist <= 2) else 1.15)
-
-            p.setPen(border_pen)
-            if is_glass:
-                grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-                grad.setColorAt(0.0, top_c)
-                grad.setColorAt(1.0, bot_c)
-                p.setBrush(QBrush(grad))
-            else:
-                p.setBrush(top_c)
+                near = dist is not None and dist <= 2
+                p.setPen(QPen(QColor(card_near if near else card_border), 1.45 if near else 1.15))
+                p.setBrush(card_bg)
             p.drawRoundedRect(rect, card_r, card_r)
 
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(security_color(s.security))
-            if is_glass:
-                dot_r = max(3.0, min(4.2, ch * 0.16))
-                p.drawEllipse(QPointF(rect.left() + 9.0, rect.center().y()), dot_r, dot_r)
-                inner = rect.adjusted(16.0, 0.5, -5.0, -0.5)
-            else:
-                sec_bar = QRectF(rect.left() + 2.5, rect.top() + 3.0, 3.8, rect.height() - 6.0)
-                p.drawRoundedRect(sec_bar, 2.0, 2.0)
-                inner = rect.adjusted(9.0, 0.5, -3.0, -0.5)
+            sec_bar = QRectF(rect.left() + 2.5, rect.top() + 3.0, 3.8, rect.height() - 6.0)
+            p.drawRoundedRect(sec_bar, 2.0, 2.0)
+            inner = rect.adjusted(9.0, 0.5, -3.0, -0.5)
 
             if selected:
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor("#f8fafc"), 1.6))
+                p.setPen(QPen(sel_ring, 1.6))
                 p.drawRoundedRect(rect.adjusted(-1.5, -1.5, 1.5, 1.5), card_r + 1.5, card_r + 1.5)
 
             label = self._sys_name(s)
@@ -1228,7 +1235,7 @@ class TacticalStarmapWidget(QWidget):
                 if fm_card.horizontalAdvance(cand) <= inner.width():
                     label = cand
             elided = fm_card.elidedText(label, Qt.TextElideMode.ElideRight, int(inner.width()))
-            p.setPen(QColor("#c4b5fd") if is_ext else QColor("#e2e8f0"))
+            p.setPen(ext_fg if is_ext else card_fg)
             p.drawText(inner, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
         return occupied
 
@@ -1243,9 +1250,9 @@ class TacticalStarmapWidget(QWidget):
         """Render ONLY pulsing own-character and threat system cards on top of the cached static layer."""
         cw, ch = self._smt_card_size()
         hw, hh = cw / 2.0, ch / 2.0
-        is_glass = self._ui_theme == "glass"
-        is_modern = self._ui_theme == "modern"
-        card_r = (ch / 2.0) if is_glass else (8.0 if is_modern else 5.0)
+        t = self._theme_palette()
+        is_light = bool(t["is_light"])
+        card_r = 8.0
         code_px = max(10.0, min(14.0, ch * 0.54))
         bold_font = self._code_font(code_px, bold=True)
         fm_bold = QFontMetrics(bold_font)
@@ -1253,6 +1260,12 @@ class TacticalStarmapWidget(QWidget):
         fm_sub = QFontMetrics(sub_font)
         dynamic_ids = own_ids | set(self._threats.keys())
         threat_nodes: list[tuple[QPointF, ThreatMarker]] = []
+
+        self_accent = str(t["accent"]) if is_light else SELF_COLOR
+        self_bg = QColor(str(t["map_self_bg"]))
+        self_fg = QColor("#0f172a") if is_light else QColor("#ffffff")
+        sel_ring = QColor("#0f172a") if is_light else QColor("#f8fafc")
+        tag_bg = QColor(255, 255, 255, 240) if is_light else QColor(8, 22, 34, 240)
 
         for sid in self._visible_ids:
             if sid not in dynamic_ids:
@@ -1267,11 +1280,6 @@ class TacticalStarmapWidget(QWidget):
             rect = QRectF(sp.x() - hw, sp.y() - hh, cw, ch)
             occupied.append(rect.adjusted(-2, -2, 2, 2))
 
-            if is_glass:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(0, 0, 0, 105))
-                p.drawRoundedRect(rect.translated(0, 2.5), card_r, card_r)
-
             if threat is not None:
                 halo = QColor(CLEAR_COLOR if threat.is_clear else SEVERITY_COLORS[threat.severity])
                 fresh = (now - threat.updated_mono) < 60 and not threat.is_clear
@@ -1282,7 +1290,7 @@ class TacticalStarmapWidget(QWidget):
                 p.drawRoundedRect(rect.adjusted(-pad, -pad, pad, pad), card_r + 3, card_r + 3)
                 threat_nodes.append((sp, threat))
             elif is_own:
-                halo = QColor(SELF_COLOR)
+                halo = QColor(self_accent)
                 halo.setAlpha(int(50 + 70 * (1.0 - pulse)))
                 pad = 4.0 + 3.0 * pulse
                 p.setPen(Qt.PenStyle.NoPen)
@@ -1292,37 +1300,36 @@ class TacticalStarmapWidget(QWidget):
             dist = self._distances.get(sid)
             if threat is not None:
                 c = QColor(CLEAR_COLOR if threat.is_clear else SEVERITY_COLORS[threat.severity])
-                top_c = QColor(c.red() // 3 + 16, c.green() // 3 + 12, c.blue() // 3 + 14, 245)
-                bot_c = QColor(c.red() // 5 + 10, c.green() // 5 + 8, c.blue() // 5 + 10, 245)
+                if is_light:
+                    fill_c = QColor(
+                        min(255, 220 + c.red() // 7),
+                        min(255, 220 + c.green() // 7),
+                        min(255, 220 + c.blue() // 7),
+                        248,
+                    )
+                    text_c = QColor("#0f172a")
+                else:
+                    fill_c = QColor(c.red() // 3 + 16, c.green() // 3 + 12, c.blue() // 3 + 14, 245)
+                    text_c = QColor("#ffffff")
                 border_pen = QPen(c, 2.0)
             else:
-                top_c, bot_c = QColor("#0d3c52"), QColor("#092838")
-                border_pen = QPen(QColor(SELF_COLOR), 2.1)
+                fill_c = self_bg
+                text_c = self_fg
+                border_pen = QPen(QColor(self_accent), 2.1)
 
             p.setPen(border_pen)
-            if is_glass:
-                grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-                grad.setColorAt(0.0, top_c)
-                grad.setColorAt(1.0, bot_c)
-                p.setBrush(QBrush(grad))
-            else:
-                p.setBrush(top_c)
+            p.setBrush(fill_c)
             p.drawRoundedRect(rect, card_r, card_r)
 
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(security_color(s.security))
-            if is_glass:
-                dot_r = max(3.0, min(4.2, ch * 0.16))
-                p.drawEllipse(QPointF(rect.left() + 9.0, rect.center().y()), dot_r, dot_r)
-                inner = rect.adjusted(16.0, 0.5, -5.0, -0.5)
-            else:
-                sec_bar = QRectF(rect.left() + 2.5, rect.top() + 3.0, 3.8, rect.height() - 6.0)
-                p.drawRoundedRect(sec_bar, 2.0, 2.0)
-                inner = rect.adjusted(9.0, 0.5, -3.0, -0.5)
+            sec_bar = QRectF(rect.left() + 2.5, rect.top() + 3.0, 3.8, rect.height() - 6.0)
+            p.drawRoundedRect(sec_bar, 2.0, 2.0)
+            inner = rect.adjusted(9.0, 0.5, -3.0, -0.5)
 
             if selected:
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor("#f8fafc"), 1.6))
+                p.setPen(QPen(sel_ring, 1.6))
                 p.drawRoundedRect(rect.adjusted(-1.5, -1.5, 1.5, 1.5), card_r + 1.5, card_r + 1.5)
 
             label = self._sys_name(s)
@@ -1334,7 +1341,7 @@ class TacticalStarmapWidget(QWidget):
                 if fm_card.horizontalAdvance(cand) <= inner.width():
                     label = cand
             elided = fm_card.elidedText(label, Qt.TextElideMode.ElideRight, int(inner.width()))
-            p.setPen(QColor("#ffffff"))
+            p.setPen(text_c)
             p.drawText(inner, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
 
             if is_own:
@@ -1345,11 +1352,10 @@ class TacticalStarmapWidget(QWidget):
                     tw = fm_sub.horizontalAdvance(tag) + 12
                     th = fm_sub.height() + 3
                     tbox = QRectF(sp.x() - tw / 2, rect.bottom() + 3, tw, th)
-                    tr = th / 2.0 if is_glass else 5.0
-                    p.setPen(QPen(QColor(SELF_COLOR), 1.0))
-                    p.setBrush(QColor(8, 22, 34, 240))
-                    p.drawRoundedRect(tbox, tr, tr)
-                    p.setPen(QColor(SELF_COLOR))
+                    p.setPen(QPen(QColor(self_accent), 1.0))
+                    p.setBrush(tag_bg)
+                    p.drawRoundedRect(tbox, 5.0, 5.0)
+                    p.setPen(QColor(self_accent))
                     p.drawText(tbox, Qt.AlignmentFlag.AlignCenter, tag)
                     occupied.append(tbox)
 
@@ -1499,10 +1505,13 @@ class TacticalStarmapWidget(QWidget):
         radius = self.NODE_RADIUS * max(0.8, min(1.6, math.sqrt(self._zoom)))
         own_ids = set(self.own_system_ids())
         show_all_labels = len(self._visible_ids) <= 90 or self._zoom >= 1.6
-        base_font = QFont(self.font())
-        base_font.setPointSizeF(max(7.5, base_font.pointSizeF() - 1.5))
-        bold_font = QFont(base_font)
-        bold_font.setBold(True)
+        base_font = self._ui_font(delta=-1.5, bold=False)
+        bold_font = self._ui_font(delta=-1.5, bold=True)
+        t = self._theme_palette()
+        is_light = bool(t["is_light"])
+        self_accent = str(t["accent"]) if is_light else SELF_COLOR
+        sel_ring = QColor("#0f172a") if is_light else QColor("#f8fafc")
+        node_rim = QColor("#ffffff") if is_light else QColor("#0b1017")
         label_queue: list[tuple[int, int, QPointF, SolarSystem, bool]] = []
 
         for sid in self._visible_ids:
@@ -1532,21 +1541,21 @@ class TacticalStarmapWidget(QWidget):
             # Own-location double ring
             if is_own:
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor(SELF_COLOR), 2.4))
+                p.setPen(QPen(QColor(self_accent), 2.4))
                 p.drawEllipse(sp, radius + 5, radius + 5)
-                ring = QColor(SELF_COLOR)
+                ring = QColor(self_accent)
                 ring.setAlpha(int(60 + 80 * (1 - pulse)))
                 p.setPen(QPen(ring, 1.4))
                 p.drawEllipse(sp, radius + 10 + 3 * pulse, radius + 10 + 3 * pulse)
 
             # Core node coloured by security
-            p.setPen(QPen(QColor("#0b1017"), 1.5))
+            p.setPen(QPen(node_rim, 1.5))
             p.setBrush(security_color(s.security))
             p.drawEllipse(sp, radius, radius)
 
             if sid == self._selected_id or sid == self._hover_id:
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor("#f8fafc"), 1.6, Qt.PenStyle.DotLine))
+                p.setPen(QPen(sel_ring, 1.6, Qt.PenStyle.DotLine))
                 p.drawEllipse(sp, radius + 3.5, radius + 3.5)
 
             important = is_own or threat is not None or sid in (self._selected_id, self._hover_id)
@@ -1624,17 +1633,20 @@ class TacticalStarmapWidget(QWidget):
                 return None
             chosen_rect = QRectF(candidates[0].x(), candidates[0].y(), total_w, total_h)
 
+        t = self._theme_palette()
+        is_light = bool(t["is_light"])
+        self_accent = str(t["accent"]) if is_light else SELF_COLOR
         tx = chosen_rect.left()
         ty = chosen_rect.top() + fm.ascent()
-        p.setPen(QColor(5, 8, 13, 225))
+        p.setPen(QColor(255, 255, 255, 225) if is_light else QColor(5, 8, 13, 225))
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             p.drawText(QPointF(tx + dx, ty + dy), label)
-        p.setPen(QColor(SELF_COLOR) if is_own else QColor("#cbd5e1"))
+        p.setPen(QColor(self_accent) if is_own else QColor(str(t["map_card_text"])))
         p.drawText(QPointF(tx, ty), label)
         p.setPen(security_color(s.security))
         p.drawText(QPointF(tx + fm.horizontalAdvance(label) + 5, ty), sec_txt)
         if tag:
-            p.setPen(QColor(SELF_COLOR))
+            p.setPen(QColor(self_accent))
             p.drawText(QPointF(tx, ty + fm.height()), tag)
         p.setFont(self.font())
         return chosen_rect
@@ -1648,9 +1660,7 @@ class TacticalStarmapWidget(QWidget):
         now: float,
         occupied: list[QRectF],
     ) -> QRectF:
-        font = QFont(self.font())
-        font.setBold(True)
-        font.setPointSizeF(max(7.5, font.pointSizeF() - 1.0))
+        font = self._ui_font(delta=-1.5, bold=True)
         p.setFont(font)
         fm = QFontMetrics(font)
         jump_txt = "" if t.jumps is None else ("同星系 · " if t.jumps == 0 else f"{t.jumps}跳 · ")
@@ -1674,12 +1684,14 @@ class TacticalStarmapWidget(QWidget):
             if not any(cand.intersects(r) for r in occupied):
                 box = cand
                 break
+        pal = self._theme_palette()
+        is_light = bool(pal["is_light"])
         color = QColor(CLEAR_COLOR if t.is_clear else SEVERITY_COLORS[t.severity])
         bg = QColor(color)
-        bg.setAlpha(45)
-        badge_r = box.height() / 2.0 if self._ui_theme == "glass" else (7.0 if self._ui_theme == "modern" else 4.0)
+        bg.setAlpha(38 if is_light else 45)
+        badge_r = 7.0
         p.setPen(QPen(color, 1.2))
-        p.setBrush(QColor(8, 12, 20, 235))
+        p.setBrush(QColor(255, 255, 255, 240) if is_light else QColor(8, 12, 20, 235))
         p.drawRoundedRect(box, badge_r, badge_r)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(bg)
@@ -1689,10 +1701,29 @@ class TacticalStarmapWidget(QWidget):
         stem_y = box.bottom() if box.bottom() < sp.y() else box.top()
         target_y = (sp.y() - radius - 3) if box.bottom() < sp.y() else (sp.y() + radius + 3)
         p.drawLine(QPointF(stem_x, stem_y), QPointF(sp.x(), target_y))
-        p.setPen(QColor("#f8fafc"))
+        p.setPen(QColor("#0f172a") if is_light else QColor("#f8fafc"))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
         p.setFont(self.font())
         return box
+
+    def _adapt_hud_color(self, color_hex: str) -> str:
+        """Darken pastel neon hues on the light theme so HUD text stays crisp and legible."""
+        if not bool(self._theme_palette()["is_light"]):
+            return color_hex
+        light_map = {
+            "#7dd3fc": "#0369a1",
+            "#38bdf8": "#0284c7",
+            "#22d3ee": "#0369a1",
+            "#4ade80": "#15803d",
+            "#fbbf24": "#b45309",
+            "#facc15": "#a16207",
+            "#c4b5fd": "#6d28d9",
+            "#e2e8f0": "#1e293b",
+            "#cbd5e1": "#334155",
+            "#94a3b8": "#475569",
+            "#64748b": "#64748b",
+        }
+        return light_map.get(color_hex.lower(), color_hex)
 
     def _draw_panel(
         self,
@@ -1702,36 +1733,40 @@ class TacticalStarmapWidget(QWidget):
         lines: list[tuple[str, str]],
         align_right: bool = False,
         max_width: int = 420,
-        title_color: str = "#7dd3fc",
+        title_color: Optional[str] = None,
     ) -> QRectF:
         """Draw a translucent HUD card; returns its rect."""
+        t = self._theme_palette()
+        resolved_title = self._adapt_hud_color(title_color or str(t["accent_soft"]))
         body_font = self._ui_font(delta=0.0, bold=False)
         title_font = self._ui_font(delta=0.0, bold=True)
         fm_b, fm_t = QFontMetrics(body_font), QFontMetrics(title_font)
         pad = 11
-        elided = [(fm_b.elidedText(t, Qt.TextElideMode.ElideRight, max_width), c) for t, c in lines]
-        width = max([fm_t.horizontalAdvance(title)] + [fm_b.horizontalAdvance(t) for t, _ in elided])
+        elided = [(fm_b.elidedText(txt, Qt.TextElideMode.ElideRight, max_width), c) for txt, c in lines]
+        width = max([fm_t.horizontalAdvance(title)] + [fm_b.horizontalAdvance(txt) for txt, _ in elided])
         width = min(width, max_width) + pad * 2
         height = pad * 2 + fm_t.height() + 5 + len(elided) * (fm_b.height() + 3)
         x = anchor.x() - width if align_right else anchor.x()
         rect = QRectF(x, anchor.y(), width, height)
-        hud_r = 13.0 if self._ui_theme == "glass" else (10.0 if self._ui_theme == "modern" else 6.0)
+        hud_r = 10.0
 
-        p.setPen(QPen(QColor(56, 189, 248, 80), 1.1))
-        p.setBrush(QColor(9, 15, 25, 224))
+        br, bg_c, bb, ba = t["map_hud_bg"]
+        er, eg, eb, ea = t["map_hud_border"]
+        p.setPen(QPen(QColor(int(er), int(eg), int(eb), int(ea)), 1.1))
+        p.setBrush(QColor(int(br), int(bg_c), int(bb), int(ba)))
         p.drawRoundedRect(rect, hud_r, hud_r)
-        p.setPen(QPen(QColor(title_color), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(QColor(resolved_title), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(rect.left() + 12, rect.top() + 1.5), QPointF(rect.left() + 52, rect.top() + 1.5))
 
         y = rect.top() + pad + fm_t.ascent()
         p.setFont(title_font)
-        p.setPen(QColor(title_color))
+        p.setPen(QColor(resolved_title))
         p.drawText(QPointF(rect.left() + pad, y), title)
         y += fm_t.descent() + 4
         p.setFont(body_font)
         for text, color in elided:
             y += fm_b.ascent() + 1
-            p.setPen(QColor(color))
+            p.setPen(QColor(self._adapt_hud_color(color)))
             p.drawText(QPointF(rect.left() + pad, y), text)
             y += fm_b.descent() + 1
         return rect
@@ -1744,6 +1779,7 @@ class TacticalStarmapWidget(QWidget):
         accent_color: str,
         align_right: bool = False,
     ) -> QRectF:
+        t = self._theme_palette()
         font = self._ui_font(delta=-0.5, bold=True)
         p.setFont(font)
         fm = QFontMetrics(font)
@@ -1751,12 +1787,13 @@ class TacticalStarmapWidget(QWidget):
         h = fm.height() + 10
         x = anchor.x() - w if align_right else anchor.x()
         rect = QRectF(x, anchor.y(), w, h)
-        pill_r = h / 2.0 if self._ui_theme == "glass" else (9.0 if self._ui_theme == "modern" else 6.0)
-        c = QColor(accent_color)
+        pill_r = 9.0
+        c = QColor(self._adapt_hud_color(accent_color))
         border = QColor(c)
         border.setAlpha(155)
+        br, bg_c, bb, ba = t["map_hud_bg"]
         p.setPen(QPen(border, 1.2))
-        p.setBrush(QColor(9, 15, 25, 222))
+        p.setBrush(QColor(int(br), int(bg_c), int(bb), int(ba)))
         p.drawRoundedRect(rect, pill_r, pill_r)
         p.setPen(c)
         p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
@@ -1764,11 +1801,13 @@ class TacticalStarmapWidget(QWidget):
         return rect
 
     def _paint_hud_status(self, p: QPainter) -> QRectF:
+        dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
         loc_key = tuple(
             (loc.character_name, loc.system_name)
             for loc in sorted(self._locations, key=lambda x: x.character_name.lower())[:6]
         )
         key = (
+            dpr,
             self._ui_theme,
             self._ui_font_family,
             self._ui_font_size,
@@ -1780,6 +1819,7 @@ class TacticalStarmapWidget(QWidget):
             tuple(self._intel_channels[:4]),
             len(self._intel_channels),
             tuple(self._vision_lines[:4]),
+            tuple(self._mod_hud_lines[:5]),
             self._notify_line,
             self._manual_focus_id,
             loc_key,
@@ -1790,10 +1830,10 @@ class TacticalStarmapWidget(QWidget):
             self._hud_status_toggle_rect = self._hud_status_cache_toggle
             return self._hud_status_cache_rect
 
-        # Render into a compact transparent QPixmap so 30 FPS threat animations blit in ~0.04ms
+        # Render into a compact transparent HiDPI QPixmap so 30 FPS threat animations blit crisply
         est_w = min(max(self.width(), 500), 480)
-        est_h = min(max(self.height(), 360), 340)
-        pix = QPixmap(est_w, est_h)
+        est_h = min(max(self.height(), 400), 440)
+        pix = self._make_hidpi_pixmap(est_w, est_h)
         pix.fill(Qt.GlobalColor.transparent)
         bp = QPainter(pix)
         bp.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1808,11 +1848,13 @@ class TacticalStarmapWidget(QWidget):
         return rect
 
     def _paint_hud_status_direct(self, p: QPainter) -> QRectF:
+        t = self._theme_palette()
+        accent_soft = str(t["accent_soft"])
         if not self._hud_status_expanded:
             n_loc = len(self._locations)
             guard_tag = "驻守中" if self._guard_mode else "在席"
             pill = f"▶ 本方态势 · {guard_tag}" + (f" · {n_loc}角色" if n_loc else "")
-            color = "#fbbf24" if self._guard_mode else "#7dd3fc"
+            color = "#fbbf24" if self._guard_mode else accent_soft
             rect = self._draw_collapsed_pill(p, QPointF(12, 12), pill, color, align_right=False)
             self._hud_status_toggle_rect = rect
             return rect
@@ -1855,6 +1897,8 @@ class TacticalStarmapWidget(QWidget):
         else:
             lines.append(("◉ 本地视觉：未启用监控区", "#64748b"))
         lines.append(self._notify_line)
+        if self._mod_hud_lines:
+            lines.extend(self._mod_hud_lines[:5])
         if self._manual_focus_id is not None:
             fs = self._starmap.get(self._manual_focus_id)
             if fs:
@@ -1959,7 +2003,7 @@ class TacticalStarmapWidget(QWidget):
             f"星系详情 · {name_txt}",
             lines,
             max_width=440,
-            title_color="#38bdf8",
+            title_color=str(self._theme_palette()["accent"]),
         )
 
     def _paint_legend(self, p: QPainter) -> None:
@@ -1967,8 +2011,11 @@ class TacticalStarmapWidget(QWidget):
         if w <= 0 or h <= 0:
             return
         strip_h = 28
+        dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
         key = (
             w,
+            dpr,
+            self._ui_theme,
             self._mode,
             self._active_region_id,
             self.jump_range,
@@ -1977,7 +2024,7 @@ class TacticalStarmapWidget(QWidget):
             self._ui_font_size,
         )
         if self._legend_cache is None or self._legend_cache_key != key:
-            pix = QPixmap(w, strip_h)
+            pix = self._make_hidpi_pixmap(w, strip_h)
             pix.fill(Qt.GlobalColor.transparent)
             bp = QPainter(pix)
             bp.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1989,21 +2036,24 @@ class TacticalStarmapWidget(QWidget):
         p.drawPixmap(0, h - strip_h, self._legend_cache)
 
     def _paint_legend_direct(self, p: QPainter, width: int, strip_h: int) -> None:
-        font = QFont(self.font())
-        font.setPointSizeF(max(7.0, font.pointSizeF() - 2))
+        t = self._theme_palette()
+        is_light = bool(t["is_light"])
+        font = self._ui_font(delta=-2.0, bold=False)
         p.setFont(font)
         fm = QFontMetrics(font)
         x, y = 14.0, strip_h - 10.0
+        self_dot = str(t["accent"]) if is_light else SELF_COLOR
         items = [
-            (SELF_COLOR, "你的位置"), (SEVERITY_COLORS[AlertSeverity.CRITICAL], "紧急"),
+            (self_dot, "你的位置"), (SEVERITY_COLORS[AlertSeverity.CRITICAL], "紧急"),
             (SEVERITY_COLORS[AlertSeverity.HIGH], "高危"), (SEVERITY_COLORS[AlertSeverity.MEDIUM], "关注"),
             (CLEAR_COLOR, "清场"), ("#2c75e1", "高安"), ("#dc6d07", "低安"), (NULLSEC_COLOR, "00"),
         ]
+        lbl_col = QColor(str(t["text_muted"]))
         for color, label in items:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(color))
             p.drawEllipse(QPointF(x + 4, y - fm.ascent() / 2 + 1), 4, 4)
-            p.setPen(QColor("#94a3b8"))
+            p.setPen(lbl_col)
             p.drawText(QPointF(x + 12, y), label)
             x += 12 + fm.horizontalAdvance(label) + 12
         if self._mode == "smt":
@@ -2012,7 +2062,7 @@ class TacticalStarmapWidget(QWidget):
             hint = f"规整星域图 · {rname} · 滚轮缩放 · 拖动平移 · 双击跨区星系跳转 · 右键菜单"
         else:
             hint = f"周边星门图 · 视野 {self.jump_range} 跳 · 滚轮缩放 · 拖动平移 · 双击居中 · 右键菜单"
-        p.setPen(QColor("#64748b"))
+        p.setPen(lbl_col)
         p.drawText(QPointF(width - 14 - fm.horizontalAdvance(hint), y), hint)
         p.setFont(self.font())
 

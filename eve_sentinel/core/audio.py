@@ -200,6 +200,34 @@ class AudioManager:
                     break
         self._tts_queue.put((text.strip(), urgent))
 
+    def speak_text(self, text: str, severity: AlertSeverity = AlertSeverity.HIGH) -> None:
+        """Public helper for Mods to announce TTS while respecting mute/audio config."""
+        with self._lock:
+            cfg = self._config
+            muted = self._muted
+        if muted or not cfg.enabled or not cfg.tts_enabled:
+            return
+        self.speak(text, urgent=(severity == AlertSeverity.CRITICAL))
+
+    def play_sound_effect(
+        self, severity: AlertSeverity = AlertSeverity.HIGH, wav_path: str = ""
+    ) -> None:
+        """Public helper for Mods to play built-in severity tone or a custom WAV file."""
+        with self._lock:
+            cfg = self._config
+            muted = self._muted
+        if muted or not cfg.enabled or not cfg.sound_enabled:
+            return
+        if wav_path and winsound is not None:
+            p = Path(wav_path)
+            if p.exists():
+                try:
+                    winsound.PlaySound(str(p), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                    return
+                except Exception:
+                    pass
+        self.play_sound(severity)
+
     def test_audio(self, severity: AlertSeverity = AlertSeverity.HIGH) -> None:
         self.play_sound(severity)
         self.speak("EVE Sentinel 预警语音测试正常，随时准备守护你的星系", urgent=True)

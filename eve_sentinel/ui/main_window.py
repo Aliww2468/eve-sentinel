@@ -55,7 +55,14 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import AppConfig, AudioConfig, get_config_path
 from ..core.controller import SentinelController
-from ..core.updater import UpdateCheckResult, check_latest_release
+from ..core.updater import (
+    AnnouncementFeed,
+    ReleaseInfo,
+    UpdateCheckResult,
+    check_latest_release,
+    fetch_announcement_feed,
+    load_cached_announcement_feed,
+)
 from ..models import (
     AlertEvent,
     AlertSeverity,
@@ -64,10 +71,20 @@ from ..models import (
     LocalVisionSnapshot,
 )
 from ..notifiers.providers import NotifyResult
+from .announcement_dialog import AnnouncementDialog
 from .local_vision_tab import LocalVisionTab
+from .mods_tab import ModsTab
 from .notifiers_tab import NotifiersTab
 from .starmap_widget import TacticalStarmapWidget
-from .styles import APP_STYLESHEET, THEME_PRESETS, build_stylesheet
+from .styles import (
+    APP_STYLESHEET,
+    DEFAULT_THEME_KEY,
+    THEME_PRESETS,
+    build_stylesheet,
+    get_theme_palette,
+    make_smooth_font,
+    normalize_theme_key,
+)
 from .update_dialog import UpdateDialog
 
 
@@ -124,6 +141,7 @@ class MainWindow(QMainWindow):
 
     MAX_ALERT_ROWS = 200
     update_check_done = Signal(object, bool)  # UpdateCheckResult, is_manual
+    announcement_feed_done = Signal(object)   # AnnouncementFeed
 
     def __init__(self, controller: SentinelController) -> None:
         super().__init__()
@@ -132,6 +150,9 @@ class MainWindow(QMainWindow):
         self._vision_latest: dict[str, LocalVisionSnapshot] = {}
         self._checking_update = False
         self._latest_release = None
+        self._announcement_feed: Optional[AnnouncementFeed] = None
+        self._active_theme = normalize_theme_key(controller.config.ui_theme)
+        self._mod_tabs: dict[str, QWidget] = {}
 
         self.setWindowTitle(f"EVE-Sentinel v{__version__} · 欧服宁静双通道预警终端")
         self.resize(1280, 820)
@@ -159,10 +180,18 @@ class MainWindow(QMainWindow):
             self._on_running_changed(False)
         self._sync_hud_from_config()
         self.update_check_done.connect(self._on_update_check_done)
+        self.announcement_feed_done.connect(self._on_announcement_feed_done)
 
-        # Silent startup update check (disabled in offscreen automated test runs)
+        # Load cached announcement feed immediately (zero network cost) & silently sync from GitHub
+        cached_feed = load_cached_announcement_feed(cfg.update_repo)
+        if cached_feed is not None:
+            self._announcement_feed = cached_feed
+            self._update_announcement_badge()
+
+        # Silent startup update & announcement check (disabled in offscreen automated test runs)
         if cfg.auto_check_updates and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             QTimer.singleShot(3000, lambda: self._start_update_check(manual=False))
+            QTimer.singleShot(3800, self._start_silent_announcement_fetch)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -188,6 +217,11 @@ class MainWindow(QMainWindow):
         self.lbl_starmap_info.setStyleSheet("color: #7dd3fc; font-weight: 600;")
         top_bar.addWidget(self.lbl_starmap_info)
         top_bar.addStretch()
+
+        self.btn_announcements = QPushButton("📢 公告栏")
+        self.btn_announcements.setToolTip("查看来自 GitHub 的置顶公告与历次版本更新日志")
+        self.btn_announcements.clicked.connect(self._open_announcement_dialog)
+        top_bar.addWidget(self.btn_announcements)
 
         self.btn_toggle_run = QPushButton("暂停监控")
         self.btn_toggle_run.clicked.connect(self._toggle_running)
@@ -245,6 +279,13 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.notifiers_tab, "📱 手机与 IM 推送中心")
 
         self.tabs.addTab(self._build_general_settings_tab(), "◈ 通用与默认设置")
+
+        self.mods_tab = ModsTab(
+            controller=self._controller,
+            hide_parent_window=self.hide,
+            show_parent_window=self._restore_from_pick,
+        )
+        self.tabs.addTab(self.mods_tab, "🧩 Mod 扩展中心")
 
         main_layout.addWidget(self.tabs, 1)
 
@@ -610,17 +651,17 @@ class MainWindow(QMainWindow):
         hint.setStyleSheet("color: #94a3b8;")
         layout.addWidget(hint)
 
-        # 0. Appearance, roundness & typography (live preview!)
-        theme_box = QGroupBox("界面外观、圆角与字体（切换即实时预览）")
+        # 0. Color theme & typography (unified soft-modern layout, live preview!)
+        theme_box = QGroupBox("界面色彩主题与字体（固定柔和现代布局 · 切换即实时预览）")
         tf = QFormLayout(theme_box)
 
         self.combo_ui_theme = QComboBox()
         for key, meta in THEME_PRESETS.items():
             self.combo_ui_theme.addItem(str(meta["label"]), key)
-        t_idx = self.combo_ui_theme.findData(cfg.ui_theme)
+        t_idx = self.combo_ui_theme.findData(normalize_theme_key(cfg.ui_theme))
         self.combo_ui_theme.setCurrentIndex(t_idx if t_idx >= 0 else 0)
         self.combo_ui_theme.currentIndexChanged.connect(self._preview_visual_theme)
-        tf.addRow("圆角与视觉主题：", self.combo_ui_theme)
+        tf.addRow("色彩主题：", self.combo_ui_theme)
 
         font_row = QHBoxLayout()
         self.combo_ui_font = QComboBox()
@@ -789,8 +830,11 @@ class MainWindow(QMainWindow):
         self.edit_update_repo.setPlaceholderText("owner/repo，例如 Aliww2468/eve-sentinel")
         self.btn_check_update_now = QPushButton("立即检查更新")
         self.btn_check_update_now.clicked.connect(lambda: self._start_update_check(manual=True))
+        btn_open_ann = QPushButton("📢 更新公告栏")
+        btn_open_ann.clicked.connect(self._open_announcement_dialog)
         repo_row.addWidget(self.edit_update_repo, 1)
         repo_row.addWidget(self.btn_check_update_now)
+        repo_row.addWidget(btn_open_ann)
         uf.addRow("更新源仓库：", repo_row)
 
         self.lbl_update_status = QLabel(f"当前版本：v{__version__}（配置目录：{get_config_path().parent}）")
@@ -848,6 +892,8 @@ class MainWindow(QMainWindow):
         self._controller.status_message.connect(self.statusBar().showMessage)
         self._controller.running_changed.connect(self._on_running_changed)
         self._controller.guard_mode_changed.connect(self._on_guard_mode_changed)
+        self._controller.mods_changed.connect(self._sync_mod_tabs)
+        self._controller.mod_hud_changed.connect(self._refresh_mod_hud)
 
     def _scan_channels_to_list(self) -> None:
         selected = set(c.lower() for c in self._get_checked_channels())
@@ -943,6 +989,7 @@ class MainWindow(QMainWindow):
             auto_check_updates=self.chk_auto_update.isChecked(),
             update_repo=self.edit_update_repo.text().strip() or "Aliww2468/eve-sentinel",
             skipped_update_version=self._controller.config.skipped_update_version,
+            last_read_announcement_id=self._controller.config.last_read_announcement_id,
             default_map_mode=str(self.combo_def_map_mode.currentData() or "smt"),
             system_name_lang=str(self.combo_name_lang.currentData() or "zh"),
             default_map_zoom=round(self.spin_def_zoom.value(), 2),
@@ -951,7 +998,7 @@ class MainWindow(QMainWindow):
             default_region_id=int(self.combo_def_region.currentData() or 10000066),
             show_hud_status=self.chk_show_hud_status.isChecked(),
             show_hud_threats=self.chk_show_hud_threats.isChecked(),
-            ui_theme=str(self.combo_ui_theme.currentData() or "modern"),
+            ui_theme=normalize_theme_key(str(self.combo_ui_theme.currentData() or DEFAULT_THEME_KEY)),
             ui_font_family=str(self.combo_ui_font.currentData() or "Microsoft YaHei UI"),
             code_font_family=str(self.combo_code_font.currentData() or "Bahnschrift"),
             ui_font_size=self.spin_ui_font_size.value(),
@@ -964,6 +1011,8 @@ class MainWindow(QMainWindow):
             ignored_keywords=ignored,
             whitelist_speakers=whitelist,
             local_zones=self.vision_tab.get_zones(),
+            enabled_mods=self._controller.mod_manager.enabled_mod_ids(),
+            gamelog_dir=self._controller.config.gamelog_dir,
             audio=AudioConfig(
                 enabled=self.chk_audio_en.isChecked(),
                 sound_enabled=self.chk_sound_en.isChecked(),
@@ -1000,21 +1049,75 @@ class MainWindow(QMainWindow):
 
     def _preview_visual_theme(self) -> None:
         self._apply_visual_theme(
-            str(self.combo_ui_theme.currentData() or "modern"),
+            str(self.combo_ui_theme.currentData() or DEFAULT_THEME_KEY),
             str(self.combo_ui_font.currentData() or "Microsoft YaHei UI"),
             str(self.combo_code_font.currentData() or "Bahnschrift"),
             self.spin_ui_font_size.value(),
         )
 
+    def _alert_row_colors(self, severity: AlertSeverity) -> tuple[QColor, QColor]:
+        is_light = bool(get_theme_palette(self._active_theme)["is_light"])
+        if is_light:
+            return {
+                AlertSeverity.CRITICAL: (QColor("#fee2e2"), QColor("#991b1b")),
+                AlertSeverity.HIGH: (QColor("#ffedd5"), QColor("#9a3412")),
+                AlertSeverity.MEDIUM: (QColor("#fef9c3"), QColor("#854d0e")),
+                AlertSeverity.INFO: (QColor("#f8fafc"), QColor("#334155")),
+            }[severity]
+        return {
+            AlertSeverity.CRITICAL: (QColor("#450a0a"), QColor("#fecaca")),
+            AlertSeverity.HIGH: (QColor("#431407"), QColor("#fed7aa")),
+            AlertSeverity.MEDIUM: (QColor("#3b2f0b"), QColor("#fef08a")),
+            AlertSeverity.INFO: (QColor("#0f172a"), QColor("#cbd5e1")),
+        }[severity]
+
     def _apply_visual_theme(
         self, theme: str, ui_font: str, code_font: str, font_size: int
     ) -> None:
-        self.setStyleSheet(build_stylesheet(theme=theme, ui_font=ui_font, font_size=font_size))
+        resolved = normalize_theme_key(theme)
+        self._active_theme = resolved
+        pal = get_theme_palette(resolved)
+        is_light = bool(pal["is_light"])
+
+        smooth_font = make_smooth_font(ui_font, font_size)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.setFont(smooth_font)
+        self.setFont(smooth_font)
+
+        self.setStyleSheet(build_stylesheet(theme=resolved, ui_font=ui_font, font_size=font_size))
         self.starmap_view.set_visual_theme(
-            theme=theme, ui_font=ui_font, code_font=code_font, font_size=font_size
+            theme=resolved, ui_font=ui_font, code_font=code_font, font_size=font_size
         )
+        accent_soft = str(pal["accent_soft"])
+        self.lbl_starmap_info.setStyleSheet(f"color: {accent_soft}; font-weight: 600;")
+        if self._latest_release is None:
+            self.btn_status_update.setStyleSheet(
+                f"color: {accent_soft}; padding: 2px 8px; border: none;"
+            )
+        else:
+            upd_col = "#15803d" if is_light else "#4ade80"
+            self.btn_status_update.setStyleSheet(
+                f"color: {upd_col}; font-weight: 700; padding: 2px 8px; border: none;"
+            )
+        self._apply_run_badge_style(self._controller.is_running)
+
         row_h = max(28, int(font_size * 2.45))
         self.alert_table.verticalHeader().setDefaultSectionSize(row_h)
+        table_code_font = make_smooth_font(code_font, font_size + 1)
+        for row in range(self.alert_table.rowCount()):
+            item0 = self.alert_table.item(row, 0)
+            ev: Optional[AlertEvent] = item0.data(Qt.ItemDataRole.UserRole) if item0 else None
+            if ev is None:
+                continue
+            bg, fg = self._alert_row_colors(ev.severity)
+            for col in range(self.alert_table.columnCount()):
+                it = self.alert_table.item(row, col)
+                if it is not None:
+                    it.setBackground(bg)
+                    it.setForeground(fg)
+                    if col in (0, 3):
+                        it.setFont(table_code_font)
 
     def _toggle_system_name_lang(self) -> None:
         nxt = "en" if self.starmap_view.name_lang == "zh" else "zh"
@@ -1175,6 +1278,72 @@ class MainWindow(QMainWindow):
         self._controller.apply_config(cfg, save=True)
         self.statusBar().showMessage(f"已跳过 v{ver} 的自动更新提醒")
 
+    def _start_silent_announcement_fetch(self) -> None:
+        repo = (
+            self.edit_update_repo.text().strip()
+            if hasattr(self, "edit_update_repo")
+            else self._controller.config.update_repo
+        ) or "Aliww2468/eve-sentinel"
+
+        def _worker() -> None:
+            feed = fetch_announcement_feed(repo=repo)
+            self.announcement_feed_done.emit(feed)
+
+        threading.Thread(target=_worker, name="EVE-AnnouncementSync", daemon=True).start()
+
+    def _on_announcement_feed_done(self, feed: AnnouncementFeed) -> None:
+        self._announcement_feed = feed
+        self._update_announcement_badge()
+
+    def _update_announcement_badge(self) -> None:
+        feed = self._announcement_feed
+        has_unread = bool(
+            feed
+            and feed.fingerprint
+            and feed.fingerprint != self._controller.config.last_read_announcement_id
+            and (feed.releases or feed.pinned_markdown.strip())
+        )
+        self.btn_announcements.setText("📢 公告栏 · 新" if has_unread else "📢 公告栏")
+        self.btn_announcements.setProperty("accent", "guard" if has_unread else "")
+        self.btn_announcements.style().unpolish(self.btn_announcements)
+        self.btn_announcements.style().polish(self.btn_announcements)
+
+    def _mark_announcement_read(self, feed: AnnouncementFeed) -> None:
+        self._announcement_feed = feed
+        if feed.fingerprint and feed.fingerprint != self._controller.config.last_read_announcement_id:
+            cfg = self._collect_full_config()
+            cfg.last_read_announcement_id = feed.fingerprint
+            self._controller.apply_config(cfg, save=True)
+        self._update_announcement_badge()
+
+    def _open_upgrade_for_release(self, rel: ReleaseInfo) -> None:
+        dlg = UpdateDialog(
+            current_version=__version__,
+            release=rel,
+            on_skip_version=self._skip_update_version,
+            on_request_app_quit=self._quit_app,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _open_announcement_dialog(self) -> None:
+        repo = (
+            self.edit_update_repo.text().strip()
+            if hasattr(self, "edit_update_repo")
+            else self._controller.config.update_repo
+        ) or "Aliww2468/eve-sentinel"
+        dlg = AnnouncementDialog(
+            repo=repo,
+            current_version=__version__,
+            initial_feed=self._announcement_feed,
+            on_feed_updated=self._mark_announcement_read,
+            on_request_upgrade=self._open_upgrade_for_release,
+            parent=self,
+        )
+        if self._announcement_feed is not None:
+            self._mark_announcement_read(self._announcement_feed)
+        dlg.exec()
+
     def _sync_hud_from_config(self) -> None:
         cfg = self._controller.config
         self.starmap_view.set_intel_channels(cfg.intel_channels)
@@ -1183,7 +1352,40 @@ class MainWindow(QMainWindow):
             self._refresh_focus_char_combo(locs)
             self.starmap_view.set_locations(locs)
         self._refresh_vision_hud()
+        self._refresh_mod_hud()
+        self._sync_mod_tabs()
         self._refresh_push_status_hud()
+
+    def _refresh_mod_hud(self) -> None:
+        self.starmap_view.set_mod_hud_lines(self._controller.mod_manager.get_hud_lines())
+
+    def _sync_mod_tabs(self) -> None:
+        """Mount or remove top-level tabs created by enabled Mods via `create_tab_widget(ctx)`."""
+        active_ids: set[str] = set()
+        for rec in self._controller.mod_manager.list_mods():
+            if not (rec.loaded and rec.instance is not None and rec.context is not None):
+                continue
+            mid = rec.manifest.id
+            active_ids.add(mid)
+            if mid in self._mod_tabs:
+                continue
+            tab_w = None
+            try:
+                tab_w = rec.instance.create_tab_widget(rec.context, self.tabs)
+            except Exception as exc:
+                self._controller.mod_manager.append_mod_log(
+                    mid, f"[UI异常已隔离] create_tab_widget: {exc}"
+                )
+            if isinstance(tab_w, QWidget):
+                self._mod_tabs[mid] = tab_w
+                self.tabs.addTab(tab_w, f"🧩 {rec.manifest.name}")
+
+        for gone_id in [mid for mid in self._mod_tabs if mid not in active_ids]:
+            w = self._mod_tabs.pop(gone_id)
+            idx = self.tabs.indexOf(w)
+            if idx >= 0:
+                self.tabs.removeTab(idx)
+            w.deleteLater()
 
     def _enabled_push_names(self) -> list[str]:
         cfg = self._controller.config
@@ -1235,21 +1437,21 @@ class MainWindow(QMainWindow):
         else:
             self._controller.start_monitoring()
 
-    def _on_running_changed(self, running: bool) -> None:
+    def _apply_run_badge_style(self, running: bool) -> None:
+        is_light = bool(get_theme_palette(self._active_theme)["is_light"])
         if running:
-            self.lbl_run_badge.setText("● 监控运行中")
-            self.lbl_run_badge.setStyleSheet(
-                "background-color: #14532d; color: #86efac; border: 1px solid #22c55e; "
-                "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
-            )
-            self.btn_toggle_run.setText("暂停监控")
+            bg, fg, bd = ("#dcfce7", "#166534", "#16a34a") if is_light else ("#14532d", "#86efac", "#22c55e")
         else:
-            self.lbl_run_badge.setText("○ 监控已暂停")
-            self.lbl_run_badge.setStyleSheet(
-                "background-color: #3f2b0d; color: #fcd34d; border: 1px solid #f59e0b; "
-                "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
-            )
-            self.btn_toggle_run.setText("启动监控")
+            bg, fg, bd = ("#fef3c7", "#92400e", "#d97706") if is_light else ("#3f2b0d", "#fcd34d", "#f59e0b")
+        self.lbl_run_badge.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
+            "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
+        )
+
+    def _on_running_changed(self, running: bool) -> None:
+        self.lbl_run_badge.setText("● 监控运行中" if running else "○ 监控已暂停")
+        self._apply_run_badge_style(running)
+        self.btn_toggle_run.setText("暂停监控" if running else "启动监控")
         self.starmap_view.set_running(running)
 
     def _on_mute_toggled(self, muted: bool) -> None:
@@ -1338,6 +1540,7 @@ class MainWindow(QMainWindow):
         src_map = {
             AlertSource.INTEL_LOG: "联盟日志",
             AlertSource.LOCAL_VISION: "本地视觉",
+            AlertSource.MOD: "Mod扩展",
             AlertSource.SYSTEM: "系统",
         }
         lang = self.starmap_view.name_lang
@@ -1358,15 +1561,11 @@ class MainWindow(QMainWindow):
             event.title,
             summary,
         ]
-        bg, fg = {
-            AlertSeverity.CRITICAL: (QColor("#450a0a"), QColor("#fecaca")),
-            AlertSeverity.HIGH: (QColor("#431407"), QColor("#fed7aa")),
-            AlertSeverity.MEDIUM: (QColor("#3b2f0b"), QColor("#fef08a")),
-            AlertSeverity.INFO: (QColor("#0f172a"), QColor("#cbd5e1")),
-        }[event.severity]
+        bg, fg = self._alert_row_colors(event.severity)
 
-        code_font = QFont(self._controller.config.code_font_family)
-        code_font.setPixelSize(self._controller.config.ui_font_size + 1)
+        code_font = make_smooth_font(
+            self._controller.config.code_font_family, self._controller.config.ui_font_size + 1
+        )
         for col, text in enumerate(row_values):
             item = QTableWidgetItem(text)
             item.setBackground(bg)

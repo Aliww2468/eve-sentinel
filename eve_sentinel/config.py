@@ -25,6 +25,23 @@ def default_eve_chatlog_dir() -> str:
     return str(candidates[0])
 
 
+VALID_UI_THEMES = (
+    "caldari_blue",
+    "amarr_gold",
+    "gallente_emerald",
+    "minmatar_crimson",
+    "triglavian_violet",
+    "dawn_light",
+)
+
+
+def _normalize_theme_key(val: Any) -> str:
+    s = str(val or "caldari_blue").strip().lower()
+    if s in ("modern", "glass", "photon"):
+        return "caldari_blue"
+    return s if s in VALID_UI_THEMES else "caldari_blue"
+
+
 @dataclass
 class AudioConfig:
     enabled: bool = True
@@ -152,6 +169,7 @@ class AppConfig:
     auto_check_updates: bool = True
     update_repo: str = "Aliww2468/eve-sentinel"
     skipped_update_version: str = ""
+    last_read_announcement_id: str = ""
     default_map_mode: str = "smt"          # "smt" or "local"
     system_name_lang: str = "zh"           # "zh" (Chinese priority, default) or "en" (English)
     default_map_zoom: float = 1.85         # 1.0 .. 3.0
@@ -160,7 +178,7 @@ class AppConfig:
     default_region_id: int = 10000066      # Perrigen Falls fallback when no char located
     show_hud_status: bool = True
     show_hud_threats: bool = False
-    ui_theme: str = "modern"               # "modern" | "glass" | "photon"
+    ui_theme: str = "caldari_blue"         # color theme key in styles.THEME_PRESETS
     ui_font_family: str = "Microsoft YaHei UI"
     code_font_family: str = "Bahnschrift"
     ui_font_size: int = 13
@@ -175,8 +193,19 @@ class AppConfig:
     )
     whitelist_speakers: list[str] = field(default_factory=list)
     local_zones: list[LocalWatchZone] = field(default_factory=list)
+    enabled_mods: list[str] = field(default_factory=list)
+    gamelog_dir: str = ""  # empty = auto-derive sibling `Gamelogs` next to `log_dir`
     audio: AudioConfig = field(default_factory=AudioConfig)
     notifiers: NotifiersConfig = field(default_factory=NotifiersConfig)
+
+    def resolve_gamelog_dir(self) -> Path:
+        if self.gamelog_dir.strip():
+            return Path(self.gamelog_dir.strip())
+        chat = Path(self.log_dir)
+        sibling = chat.parent / "Gamelogs"
+        if sibling.exists() or chat.name.lower() == "chatlogs":
+            return sibling
+        return Path.home() / "Documents" / "EVE" / "logs" / "Gamelogs"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -195,6 +224,7 @@ class AppConfig:
             "auto_check_updates": self.auto_check_updates,
             "update_repo": self.update_repo,
             "skipped_update_version": self.skipped_update_version,
+            "last_read_announcement_id": self.last_read_announcement_id,
             "default_map_mode": self.default_map_mode,
             "system_name_lang": self.system_name_lang,
             "default_map_zoom": self.default_map_zoom,
@@ -216,6 +246,8 @@ class AppConfig:
             "ignored_keywords": list(self.ignored_keywords),
             "whitelist_speakers": list(self.whitelist_speakers),
             "local_zones": [z.to_dict() for z in self.local_zones],
+            "enabled_mods": list(self.enabled_mods),
+            "gamelog_dir": self.gamelog_dir,
             "audio": asdict(self.audio),
             "notifiers": {
                 "bark": asdict(self.notifiers.bark),
@@ -258,6 +290,7 @@ class AppConfig:
             update_repo=str(data.get("update_repo") or "Aliww2468/eve-sentinel").strip()
             or "Aliww2468/eve-sentinel",
             skipped_update_version=str(data.get("skipped_update_version") or "").strip(),
+            last_read_announcement_id=str(data.get("last_read_announcement_id") or "").strip(),
             default_map_mode="local"
             if str(data.get("default_map_mode") or "").lower() == "local"
             else "smt",
@@ -270,9 +303,7 @@ class AppConfig:
             default_region_id=int(data.get("default_region_id", 10000066)),
             show_hud_status=bool(data.get("show_hud_status", True)),
             show_hud_threats=bool(data.get("show_hud_threats", False)),
-            ui_theme=str(data.get("ui_theme") or "modern")
-            if str(data.get("ui_theme") or "modern") in ("modern", "glass", "photon")
-            else "modern",
+            ui_theme=_normalize_theme_key(data.get("ui_theme")),
             ui_font_family=str(data.get("ui_font_family") or "Microsoft YaHei UI"),
             code_font_family=str(data.get("code_font_family") or "Bahnschrift"),
             ui_font_size=max(11, min(18, int(data.get("ui_font_size", 13)))),
@@ -293,6 +324,8 @@ class AppConfig:
                 for item in (data.get("local_zones") or [])
                 if isinstance(item, dict)
             ],
+            enabled_mods=[str(m).strip() for m in (data.get("enabled_mods") or []) if str(m).strip()],
+            gamelog_dir=str(data.get("gamelog_dir") or "").strip(),
             audio=_load_dc(AudioConfig, audio_raw),
             notifiers=NotifiersConfig(
                 bark=_load_dc(BarkConfig, notifiers_raw.get("bark") or {}),
@@ -341,6 +374,20 @@ def get_user_data_dir() -> Path:
 
 def get_config_path() -> Path:
     return get_user_data_dir() / "config.json"
+
+
+def get_mods_dir() -> Path:
+    """Return writable external Mods directory (`mods/` in source mode, `%APPDATA%\\EVE-Sentinel\\mods` in EXE)."""
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parent.parent / "mods"
+    exe_dir = Path(sys.executable).resolve().parent
+    if (exe_dir / "portable.flag").exists():
+        return exe_dir / "mods"
+    return get_user_data_dir() / "mods"
+
+
+def get_mod_configs_dir() -> Path:
+    return get_user_data_dir() / "mod_configs"
 
 
 def load_config(path: Path | None = None) -> AppConfig:

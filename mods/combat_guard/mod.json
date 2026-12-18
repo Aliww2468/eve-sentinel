@@ -1,0 +1,10 @@
+{
+  "id": "combat_guard",
+  "name": "战斗日志守护 & 赏金统计",
+  "version": "1.0.0",
+  "author": "EVE-Sentinel",
+  "description": "监听 EVE Gamelogs：被反跳/掉盾/出现官员势力怪时立刻预警，并在星图左上角实时统计刷怪赏金（ISK/小时）。",
+  "entry": "main.py",
+  "api_version": "1.0",
+  "tags": ["战斗日志", "防反跳", "刷怪统计"]
+}

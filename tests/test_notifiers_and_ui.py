@@ -144,7 +144,7 @@ def test_gui_offscreen_smoke(tmp_path) -> None:
     controller = SentinelController(config=cfg, config_path=tmp_path / "config.json")
     win = MainWindow(controller)
     try:
-        assert win.tabs.count() == 5
+        assert win.tabs.count() == 6
         assert controller.config.minimize_to_tray is False
         assert win.chk_min_tray.isChecked() is False
         assert win.starmap_view._hud_threats_expanded is False
@@ -460,24 +460,37 @@ def test_general_default_settings_tab_persistence_and_effects(tmp_path) -> None:
         # Modify in UI, save to isolated tmp config, and verify reload
         win.chk_min_tray.setChecked(True)
         win.spin_def_zoom.setValue(2.5)
-        win.combo_ui_theme.setCurrentIndex(win.combo_ui_theme.findData("glass"))
+        win.combo_ui_theme.setCurrentIndex(win.combo_ui_theme.findData("amarr_gold"))
         win.spin_ui_font_size.setValue(14)
         app.processEvents()
-        assert win.starmap_view._ui_theme == "glass"
+        assert win.starmap_view._ui_theme == "amarr_gold"
         assert win.starmap_view._ui_font_size == 14
+        from PySide6.QtGui import QFont
+        assert app.font().hintingPreference() == QFont.HintingPreference.PreferNoHinting
+        assert bool(app.font().styleStrategy() & QFont.StyleStrategy.PreferAntialias)
+
+        # Light theme also applies cleanly and persists
+        win.combo_ui_theme.setCurrentIndex(win.combo_ui_theme.findData("dawn_light"))
+        app.processEvents()
+        assert win.starmap_view._ui_theme == "dawn_light"
         win._save_all_settings()
         reloaded = load_config(path=cfg_file)
         assert reloaded.minimize_to_tray is True
         assert reloaded.default_map_zoom == 2.5
-        assert reloaded.ui_theme == "glass"
+        assert reloaded.ui_theme == "dawn_light"
         assert reloaded.ui_font_size == 14
         assert reloaded.default_capture_mode == "window"
 
-        # Reset button restores recommended defaults (minimize_to_tray=False, zoom=1.85, modern)
+        # Legacy theme names ("glass"/"modern"/"photon") transparently migrate to "caldari_blue"
+        legacy_raw = cfg_file.read_text(encoding="utf-8").replace('"dawn_light"', '"glass"')
+        cfg_file.write_text(legacy_raw, encoding="utf-8")
+        assert load_config(path=cfg_file).ui_theme == "caldari_blue"
+
+        # Reset button restores recommended defaults (minimize_to_tray=False, zoom=1.85, caldari_blue)
         win._reset_general_defaults()
         assert win.chk_min_tray.isChecked() is False
         assert win.spin_def_zoom.value() == 1.85
-        assert win.combo_ui_theme.currentData() == "modern"
+        assert win.combo_ui_theme.currentData() == "caldari_blue"
     finally:
         win._really_quit = True
         win.close()
@@ -781,3 +794,104 @@ def test_github_auto_updater_version_compare_asset_pick_and_dialog(tmp_path, mon
         assert skipped == ["1.2.0"]
     finally:
         dlg.close()
+
+
+
+def test_github_announcement_feed_cache_unread_badge_and_dialog(monkeypatch, tmp_path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    import eve_sentinel.core.updater as upd
+    from eve_sentinel.config import load_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.announcement_dialog import AnnouncementDialog
+    from eve_sentinel.ui.main_window import MainWindow
+
+    class _FakeResp:
+        def __init__(self, status_code: int, json_data=None, text: str = ""):
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text
+
+        def json(self):
+            return self._json
+
+    fake_releases = [
+        {
+            "tag_name": "v1.1.0",
+            "name": "EVE-Sentinel v1.1.0 · Mod扩展与6套主题",
+            "body": "### 本次更新\n- 新增 Mod 扩展中心\n- 新增 6 套配色主题",
+            "html_url": "https://github.com/owner/repo/releases/tag/v1.1.0",
+            "published_at": "2026-12-19T00:10:00Z",
+            "assets": [
+                {
+                    "name": "EVE-Sentinel-Setup-v1.1.0.exe",
+                    "browser_download_url": "https://example.invalid/v1.1.0.exe",
+                    "size": 1000,
+                }
+            ],
+        },
+        {
+            "tag_name": "v1.0.0",
+            "name": "EVE-Sentinel v1.0.0",
+            "body": "首个正式中文安装版",
+            "html_url": "https://github.com/owner/repo/releases/tag/v1.0.0",
+            "published_at": "2026-12-18T14:30:00Z",
+            "assets": [],
+        },
+    ]
+
+    monkeypatch.setattr(upd, "_http_get_json_with_fallback", lambda url, timeout=10.0: _FakeResp(200, fake_releases))
+    monkeypatch.setattr(upd, "_http_get_text_with_fallback", lambda url, timeout=6.0: "# 置顶公告\n欢迎更新！")
+
+    cache_file = tmp_path / "ann_cache.json"
+    feed = upd.fetch_announcement_feed("owner/repo", cache_path=cache_file)
+    assert feed.ok is True and feed.from_cache is False
+    assert len(feed.releases) == 2
+    assert feed.releases[0].version == "1.1.0"
+    assert "置顶公告" in feed.pinned_markdown
+    assert cache_file.exists()
+
+    # Offline fallback returns cached releases seamlessly
+    monkeypatch.setattr(upd, "_http_get_json_with_fallback", lambda url, timeout=10.0: (_ for _ in ()).throw(RuntimeError("offline")))
+    offline_feed = upd.fetch_announcement_feed("owner/repo", cache_path=cache_file)
+    assert offline_feed.from_cache is True
+    assert len(offline_feed.releases) == 2
+
+    # MainWindow unread badge lights up and clears when marked read
+    app = QApplication.instance() or QApplication([])
+    cfg_file = tmp_path / "config.json"
+    cfg = AppConfig(log_dir=str(tmp_path), auto_start_monitoring=False, update_repo="owner/repo")
+    cfg.audio.enabled = False
+    ctrl = SentinelController(config=cfg, config_path=cfg_file, mods_dir=tmp_path / "mods", mod_configs_dir=tmp_path / "mcfg")
+    win = MainWindow(ctrl)
+    try:
+        win._on_announcement_feed_done(feed)
+        assert "新" in win.btn_announcements.text()
+        assert win.btn_announcements.property("accent") == "guard"
+
+        win._mark_announcement_read(feed)
+        assert "新" not in win.btn_announcements.text()
+        assert load_config(path=cfg_file).last_read_announcement_id == feed.fingerprint
+
+        # AnnouncementDialog renders pinned notice + 2 releases, upgrade button visible for newer v1.1.0
+        upgraded: list[str] = []
+        dlg = AnnouncementDialog(
+            repo="owner/repo",
+            current_version="1.0.0",
+            initial_feed=feed,
+            on_request_upgrade=lambda rel: upgraded.append(rel.version),
+            parent=win,
+        )
+        try:
+            assert dlg.entry_list.count() == 3  # 1 pinned + 2 releases
+            dlg.entry_list.setCurrentRow(1)  # v1.1.0 (newer than 1.0.0)
+            app.processEvents()
+            assert dlg.btn_upgrade.isVisibleTo(dlg) is True
+            dlg.btn_upgrade.click()
+            assert upgraded == ["1.1.0"]
+        finally:
+            dlg.close()
+    finally:
+        win._really_quit = True
+        win.close()
+        ctrl.shutdown()

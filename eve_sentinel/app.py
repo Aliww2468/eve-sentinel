@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 import sys
 
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from .core.controller import SentinelController
 from .ui.main_window import MainWindow, create_sentinel_icon
+from .ui.styles import make_smooth_font
 
 
 def _set_windows_app_id() -> None:
@@ -40,8 +43,13 @@ def _acquire_app_mutex():
 def main() -> int:
     _set_windows_app_id()
     _mutex_handle = _acquire_app_mutex()
+    # Keep fractional Windows DPI scaling (125% / 150%) razor-sharp with smooth DirectWrite fonts
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
     app.setApplicationName("EVE-Sentinel")
+    app.setFont(make_smooth_font("Microsoft YaHei UI", 13))
     app.setWindowIcon(create_sentinel_icon())
     app.setQuitOnLastWindowClosed(False)
 

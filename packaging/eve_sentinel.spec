@@ -10,6 +10,9 @@ datas = [
     (str(PROJECT_ROOT / "data" / "starmap.json"), "data"),
     (str(PROJECT_ROOT / "data" / "region_layouts.json"), "data"),
     (str(PROJECT_ROOT / "assets" / "sentinel.ico"), "assets"),
+    (str(PROJECT_ROOT / "ANNOUNCEMENTS.md"), "."),
+    (str(PROJECT_ROOT / "mods" / "combat_guard"), "mods/combat_guard"),
+    (str(PROJECT_ROOT / "mods" / "keyword_watch.py"), "mods"),
 ]
 datas += collect_data_files("rapidocr_onnxruntime")
 
@@ -24,6 +27,7 @@ hiddenimports = [
     "rapidocr_onnxruntime.ch_ppocr_cls",
 ]
 hiddenimports += collect_submodules("rapidocr_onnxruntime")
+hiddenimports += collect_submodules("eve_sentinel.mods")
 
 excludes = [
     "tkinter",

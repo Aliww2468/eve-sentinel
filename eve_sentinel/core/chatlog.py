@@ -131,6 +131,10 @@ class ChatMessage:
     file_path: str
     is_backfill: bool = False
 
+    @property
+    def channel(self) -> str:
+        return self.channel_name
+
 
 def parse_eve_timestamp_local(ts_str: str) -> Optional[datetime]:
     """Convert EVE UTC chatlog timestamp (`YYYY.MM.DD HH:MM:SS`) to naive local datetime."""

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +16,7 @@ from typing import Callable, Optional
 
 import httpx
 
+from ..config import get_bundle_dir, get_user_data_dir
 from ..notifiers.providers import _build_http_client
 
 VERSION_NUM_RE = re.compile(r"\d+")
@@ -278,3 +282,198 @@ def launch_installer_and_upgrade(installer_path: Path, silent: bool = True) -> N
         # Non-exe archive (e.g. .zip): open folder so user can extract manually
         if os.name == "nt":
             os.startfile(str(installer_path.parent))  # type: ignore[attr-defined]
+
+
+
+@dataclass(frozen=True)
+class AnnouncementFeed:
+    """Aggregated GitHub Releases changelog feed + optional pinned `ANNOUNCEMENTS.md`."""
+
+    ok: bool
+    repo: str
+    releases: list[ReleaseInfo]
+    pinned_markdown: str = ""
+    fetched_at: str = ""
+    from_cache: bool = False
+    message: str = ""
+    fingerprint: str = ""
+
+
+def _parse_release_item(data: dict, clean_repo: str) -> Optional[ReleaseInfo]:
+    if not isinstance(data, dict) or data.get("draft"):
+        return None
+    tag_name = str(data.get("tag_name") or "").strip()
+    ver = normalize_version(tag_name)
+    if not ver:
+        return None
+    inst_url, inst_name, inst_size = _select_windows_asset(data.get("assets") or [])
+    return ReleaseInfo(
+        version=ver,
+        tag_name=tag_name,
+        name=str(data.get("name") or tag_name).strip(),
+        body=str(data.get("body") or "").strip(),
+        html_url=str(data.get("html_url") or f"https://github.com/{clean_repo}/releases"),
+        published_at=str(data.get("published_at") or ""),
+        installer_url=inst_url,
+        installer_name=inst_name,
+        installer_size=inst_size,
+    )
+
+
+def _compute_feed_fingerprint(releases: list[ReleaseInfo], pinned_markdown: str) -> str:
+    top_tag = releases[0].tag_name if releases else ""
+    h = hashlib.sha1(f"{top_tag}|{pinned_markdown.strip()}".encode("utf-8")).hexdigest()[:12]
+    return f"{top_tag}:{h}" if top_tag else f"notice:{h}"
+
+
+def _read_local_fallback_announcements() -> str:
+    cand = get_bundle_dir() / "ANNOUNCEMENTS.md"
+    if cand.exists():
+        try:
+            return cand.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    return ""
+
+
+def load_cached_announcement_feed(
+    repo: str, cache_path: Optional[Path] = None
+) -> Optional[AnnouncementFeed]:
+    cpath = cache_path or (get_user_data_dir() / "announcements_cache.json")
+    if not cpath.exists():
+        return None
+    try:
+        raw = json.loads(cpath.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        rels = [
+            ReleaseInfo(**item)
+            for item in (raw.get("releases") or [])
+            if isinstance(item, dict) and "version" in item
+        ]
+        pinned = str(raw.get("pinned_markdown") or "")
+        fetched_at = str(raw.get("fetched_at") or "")
+        fp = str(raw.get("fingerprint") or _compute_feed_fingerprint(rels, pinned))
+        return AnnouncementFeed(
+            ok=True,
+            repo=str(raw.get("repo") or repo),
+            releases=rels,
+            pinned_markdown=pinned,
+            fetched_at=fetched_at,
+            from_cache=True,
+            message=f"已加载本地缓存（上次同步：{fetched_at or '未知'}）",
+            fingerprint=fp,
+        )
+    except Exception:
+        return None
+
+
+def save_cached_announcement_feed(
+    feed: AnnouncementFeed, cache_path: Optional[Path] = None
+) -> None:
+    cpath = cache_path or (get_user_data_dir() / "announcements_cache.json")
+    try:
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "repo": feed.repo,
+            "fetched_at": feed.fetched_at,
+            "pinned_markdown": feed.pinned_markdown,
+            "fingerprint": feed.fingerprint,
+            "releases": [asdict(r) for r in feed.releases],
+        }
+        cpath.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _http_get_text_with_fallback(url: str, timeout: float = 8.0) -> Optional[str]:
+    headers = {"User-Agent": "EVE-Sentinel-Updater/1.0"}
+    client, using_proxy = _build_http_client(timeout=timeout, use_proxy=True)
+    try:
+        try:
+            with client:
+                resp = client.get(url, headers=headers)
+        except (httpx.ProxyError, httpx.ConnectError):
+            if not using_proxy:
+                return None
+            direct_client, _ = _build_http_client(timeout=timeout, use_proxy=False)
+            with direct_client:
+                resp = direct_client.get(url, headers=headers)
+        if resp.status_code == 200:
+            return resp.text.strip()
+    except Exception:
+        return None
+    return None
+
+
+def fetch_announcement_feed(
+    repo: str,
+    limit: int = 15,
+    timeout: float = 10.0,
+    cache_path: Optional[Path] = None,
+) -> AnnouncementFeed:
+    """Fetch GitHub Releases history + optional `ANNOUNCEMENTS.md`, with offline cache fallback."""
+    clean_repo = (repo or "").strip().strip("/")
+    if "/" not in clean_repo:
+        return AnnouncementFeed(
+            ok=False,
+            repo=clean_repo,
+            releases=[],
+            pinned_markdown=_read_local_fallback_announcements(),
+            message="仓库格式无效（应为 owner/repo）",
+        )
+
+    api_url = f"https://api.github.com/repos/{clean_repo}/releases?per_page={max(1, min(30, int(limit)))}"
+    try:
+        resp = _http_get_json_with_fallback(api_url, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"GitHub API 返回 HTTP {resp.status_code}")
+        items = resp.json()
+        if not isinstance(items, list):
+            raise RuntimeError("GitHub Releases 响应格式异常")
+        releases = [
+            rel for raw in items if (rel := _parse_release_item(raw, clean_repo)) is not None
+        ]
+    except Exception as exc:
+        cached = load_cached_announcement_feed(clean_repo, cache_path=cache_path)
+        if cached is not None:
+            return AnnouncementFeed(
+                ok=False,
+                repo=cached.repo,
+                releases=cached.releases,
+                pinned_markdown=cached.pinned_markdown or _read_local_fallback_announcements(),
+                fetched_at=cached.fetched_at,
+                from_cache=True,
+                message=f"拉取 GitHub 失败（{exc}），已显示本地缓存",
+                fingerprint=cached.fingerprint,
+            )
+        local_md = _read_local_fallback_announcements()
+        return AnnouncementFeed(
+            ok=False,
+            repo=clean_repo,
+            releases=[],
+            pinned_markdown=local_md,
+            message=f"拉取 GitHub 公告失败：{exc}",
+            fingerprint=_compute_feed_fingerprint([], local_md) if local_md else "",
+        )
+
+    # Optional pinned bulletin from repository `ANNOUNCEMENTS.md` (main branch)
+    raw_url = f"https://raw.githubusercontent.com/{clean_repo}/main/ANNOUNCEMENTS.md"
+    pinned_md = _http_get_text_with_fallback(raw_url, timeout=min(timeout, 6.0))
+    if not pinned_md:
+        pinned_md = _read_local_fallback_announcements()
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    fp = _compute_feed_fingerprint(releases, pinned_md)
+    feed = AnnouncementFeed(
+        ok=True,
+        repo=clean_repo,
+        releases=releases,
+        pinned_markdown=pinned_md,
+        fetched_at=now_str,
+        from_cache=False,
+        message=f"已从 GitHub 同步 {len(releases)} 个发布版本（{now_str}）",
+        fingerprint=fp,
+    )
+    save_cached_announcement_feed(feed, cache_path=cache_path)
+    return feed

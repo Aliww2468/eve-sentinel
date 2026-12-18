@@ -22,8 +22,10 @@ from ..notifiers.providers import NotifyResult
 from .alert_engine import AlertEngine
 from .audio import AudioManager
 from .chatlog import ChatMessage, ChatlogWatcher, discover_channels
+from .gamelog import GamelogEntry, GamelogWatcher
 from .local_vision import LocalVisionMonitor
 from .starmap import StarMap
+from ..mods.manager import ModManager
 
 
 class SentinelController(QObject):
@@ -36,11 +38,16 @@ class SentinelController(QObject):
     status_message = Signal(str)
     running_changed = Signal(bool)
     guard_mode_changed = Signal(bool)
+    mods_changed = Signal()
+    mod_hud_changed = Signal()
+    mod_log_appended = Signal(str, str)  # mod_id, log_line
 
     def __init__(
         self,
         config: Optional[AppConfig] = None,
         config_path: Optional[Path] = None,
+        mods_dir: Optional[Path] = None,
+        mod_configs_dir: Optional[Path] = None,
     ) -> None:
         super().__init__()
         self._config_path = config_path
@@ -52,6 +59,7 @@ class SentinelController(QObject):
             self.config.notifiers, on_result=self._on_notify_result
         )
         self._chat_watcher: Optional[ChatlogWatcher] = None
+        self._gamelog_watcher: Optional[GamelogWatcher] = None
         self._vision_monitor: Optional[LocalVisionMonitor] = None
         self._running = False
         self._guard_mode = False
@@ -59,7 +67,16 @@ class SentinelController(QObject):
         self._last_ui_vision_state: dict[str, tuple] = {}
         self._last_ui_vision_emit: dict[str, float] = {}
 
+        self.mod_manager = ModManager(
+            controller=self,
+            mods_dir=mods_dir,
+            configs_dir=mod_configs_dir,
+            on_mods_changed=self._on_mods_changed,
+            on_hud_changed=self.mod_hud_changed.emit,
+            on_log_appended=self.mod_log_appended.emit,
+        )
         self.audio.start()
+        self.mod_manager.load_enabled_mods(self.config.enabled_mods)
 
     @property
     def is_running(self) -> bool:
@@ -98,6 +115,8 @@ class SentinelController(QObject):
         self._chat_watcher.start()
         self._vision_monitor.start()
         self._running = True
+        self._sync_gamelog_watcher()
+        self.mod_manager.dispatch_start()
         self.running_changed.emit(True)
         self.status_message.emit(
             f"监控已启动 · 已加载 {self.starmap.system_count} 个星系 · "
@@ -114,9 +133,43 @@ class SentinelController(QObject):
         if self._vision_monitor:
             self._vision_monitor.stop()
             self._vision_monitor = None
+        if self._gamelog_watcher:
+            self._gamelog_watcher.stop()
+            self._gamelog_watcher = None
         self._running = False
+        self.mod_manager.dispatch_stop()
         self.running_changed.emit(False)
         self.status_message.emit("监控已暂停")
+
+    def _sync_gamelog_watcher(self) -> None:
+        """Start GamelogWatcher only when running AND at least one enabled Mod subscribes."""
+        want = self._running and self.mod_manager.has_gamelog_subscribers()
+        if want and self._gamelog_watcher is None:
+            self._gamelog_watcher = GamelogWatcher(
+                log_dir=self.config.resolve_gamelog_dir(),
+                on_entry=self.mod_manager.dispatch_gamelog,
+            )
+            self._gamelog_watcher.start()
+        elif not want and self._gamelog_watcher is not None:
+            self._gamelog_watcher.stop()
+            self._gamelog_watcher = None
+
+    def _on_mods_changed(self) -> None:
+        self._sync_gamelog_watcher()
+        self.mods_changed.emit()
+
+    def set_mod_enabled(self, mod_id: str, enabled: bool) -> tuple[bool, str]:
+        if enabled:
+            ok, msg = self.mod_manager.enable_mod(mod_id)
+        else:
+            self.mod_manager.disable_mod(mod_id)
+            ok, msg = True, "已禁用"
+        self.config.enabled_mods = self.mod_manager.enabled_mod_ids()
+        save_config(self.config, path=self._config_path)
+        return ok, msg
+
+    def emit_mod_alert(self, event: AlertEvent) -> None:
+        self._emit_alert(event, allow_mod_intercept=False)
 
     def apply_config(self, new_config: AppConfig, save: bool = True) -> None:
         log_dir_changed = new_config.log_dir != self.config.log_dir
@@ -240,6 +293,7 @@ class SentinelController(QObject):
 
     def shutdown(self) -> None:
         self.stop_monitoring()
+        self.mod_manager.shutdown()
         self.audio.stop()
         self.dispatcher.shutdown()
 
@@ -247,9 +301,12 @@ class SentinelController(QObject):
         self.alert_engine.record_location(loc, is_initial=self._initial_location_boot)
         # After the first few locations arrive during bootstrap, subsequent ones trigger gate grace
         self._initial_location_boot = False
-        self.locations_updated.emit(self.alert_engine.get_locations())
+        locs = self.alert_engine.get_locations()
+        self.locations_updated.emit(locs)
+        self.mod_manager.dispatch_location(locs)
 
     def _on_intel_message(self, msg: ChatMessage) -> None:
+        self.mod_manager.dispatch_chat(msg)
         event = self.alert_engine.evaluate_intel(msg)
         if event is not None:
             self._emit_alert(event)
@@ -271,11 +328,15 @@ class SentinelController(QObject):
             self._last_ui_vision_state[snap.zone_id] = state_key
             self._last_ui_vision_emit[snap.zone_id] = now
             self.vision_snapshot.emit(snap)
+        self.mod_manager.dispatch_vision(zone, snap)
         event = self.alert_engine.evaluate_local_vision(zone, snap)
         if event is not None:
             self._emit_alert(event)
 
-    def _emit_alert(self, event: AlertEvent) -> None:
+    def _emit_alert(self, event: AlertEvent, allow_mod_intercept: bool = True) -> None:
+        if allow_mod_intercept and event.source != AlertSource.MOD:
+            if not self.mod_manager.dispatch_alert(event):
+                return
         self.alert_received.emit(event)
         if event.is_backfill:
             return
