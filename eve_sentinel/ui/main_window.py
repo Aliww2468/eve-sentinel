@@ -148,6 +148,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._controller = controller
         self._really_quit = False
+        self._shutdown_done = False
         self._vision_latest: dict[str, LocalVisionSnapshot] = {}
         self._checking_update = False
         self._latest_release = None
@@ -1719,10 +1720,17 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def _restore_from_tray(self) -> None:
-        self.showNormal()
+    def bring_to_front(self) -> None:
+        """Restore window from tray/minimized state and bring it to foreground."""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
         self.raise_()
         self.activateWindow()
+
+    def _restore_from_tray(self) -> None:
+        self.bring_to_front()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -1731,17 +1739,25 @@ class MainWindow(QMainWindow):
         ):
             self._restore_from_tray()
 
-    def _quit_app(self) -> None:
-        self._really_quit = True
+    def _perform_clean_shutdown(self) -> None:
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
         self._controller.shutdown()
         self.tray.hide()
+
+    def _quit_app(self) -> None:
+        self._really_quit = True
+        self._perform_clean_shutdown()
+        self.close()
         QApplication.quit()
 
     def closeEvent(self, event) -> None:
         if self._really_quit or not self._controller.config.minimize_to_tray:
-            self._controller.shutdown()
-            self.tray.hide()
+            self._really_quit = True
+            self._perform_clean_shutdown()
             event.accept()
+            QApplication.quit()
             return
         event.ignore()
         self.hide()

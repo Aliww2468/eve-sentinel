@@ -37,7 +37,7 @@ UninstallDisplayName={#MyAppName}（欧服宁静双通道预警终端）
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=force
 RestartApplications=yes
 AppMutex=EVESentinelSingleInstance
 
@@ -64,3 +64,28 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure KillRunningSentinel();
+var
+  ResultCode: Integer;
+begin
+  { Force-terminate any running or invisible lingering EVE-Sentinel.exe before overwriting/removing files }
+  if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM EVE-Sentinel.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if ResultCode = 0 then
+      Sleep(450);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  KillRunningSentinel();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  KillRunningSentinel();
+  Result := True;
+end;

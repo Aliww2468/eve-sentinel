@@ -980,3 +980,77 @@ def test_download_release_asset_resumes_after_mid_stream_disconnect(monkeypatch)
         assert dest.exists() and dest.read_bytes() == full_payload
     finally:
         dest.unlink(missing_ok=True)
+
+
+
+def test_close_event_quits_loop_single_instance_wakes_and_iss_taskkill(tmp_path) -> None:
+    """Regression: closing window with minimize_to_tray=False quits app.exec() (no invisible zombie)."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from pathlib import Path
+    import uuid
+    from PySide6.QtCore import QTimer
+    from PySide6.QtNetwork import QLocalServer
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.app import _start_instance_server, _try_wake_existing_instance
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    prev_quit_last = app.quitOnLastWindowClosed()
+    app.setQuitOnLastWindowClosed(False)
+
+    cfg = AppConfig(log_dir=str(tmp_path), minimize_to_tray=False, auto_start_monitoring=False)
+    cfg.audio.enabled = False
+    ctrl = SentinelController(
+        config=cfg,
+        config_path=tmp_path / "config.json",
+        mods_dir=tmp_path / "mods",
+        mod_configs_dir=tmp_path / "mcfg",
+    )
+    win = MainWindow(ctrl)
+    try:
+        win.show()
+        # Safety fallback timer in case closeEvent fails to quit event loop
+        timed_out = {"hit": False}
+
+        def _timeout_fail() -> None:
+            timed_out["hit"] = True
+            app.quit()
+
+        safety = QTimer()
+        safety.setSingleShot(True)
+        safety.timeout.connect(_timeout_fail)
+        safety.start(2000)
+
+        QTimer.singleShot(50, win.close)
+        app.exec()
+        safety.stop()
+        assert timed_out["hit"] is False
+        assert win._shutdown_done is True
+
+        # Single-instance QLocalServer wake test on isolated pipe name
+        pipe_name = f"EVE_Sentinel_Test_{uuid.uuid4().hex[:8]}"
+        woke = {"count": 0}
+        srv = _start_instance_server(lambda: woke.__setitem__("count", woke["count"] + 1), server_name=pipe_name, force=True)
+        assert srv is not None
+        try:
+            assert _try_wake_existing_instance(server_name=pipe_name, force=True) is True
+            for _ in range(20):
+                app.processEvents()
+                if woke["count"] >= 1:
+                    break
+            assert woke["count"] == 1
+        finally:
+            srv.close()
+            QLocalServer.removeServer(pipe_name)
+
+        # Verify Inno Setup installer kills running/lingering EVE-Sentinel.exe on install/uninstall
+        iss_path = Path(__file__).resolve().parent.parent / "packaging" / "installer.iss"
+        iss_text = iss_path.read_text(encoding="utf-8-sig")
+        assert "taskkill.exe" in iss_text
+        assert "EVE-Sentinel.exe" in iss_text
+        assert "PrepareToInstall" in iss_text
+        assert "InitializeUninstall" in iss_text
+    finally:
+        app.setQuitOnLastWindowClosed(prev_quit_last)
+        ctrl.shutdown()
