@@ -26,6 +26,9 @@ def default_eve_chatlog_dir() -> str:
 
 
 VALID_UI_THEMES = (
+    "obsidian_white",
+    "obsidian_cyan",
+    "obsidian_gold",
     "caldari_blue",
     "amarr_gold",
     "gallente_emerald",
@@ -36,10 +39,10 @@ VALID_UI_THEMES = (
 
 
 def _normalize_theme_key(val: Any) -> str:
-    s = str(val or "caldari_blue").strip().lower()
+    s = str(val or "obsidian_white").strip().lower()
     if s in ("modern", "glass", "photon"):
-        return "caldari_blue"
-    return s if s in VALID_UI_THEMES else "caldari_blue"
+        return "obsidian_white"
+    return s if s in VALID_UI_THEMES else "obsidian_white"
 
 
 @dataclass
@@ -170,6 +173,7 @@ class AppConfig:
     update_repo: str = "Aliww2468/eve-sentinel"
     skipped_update_version: str = ""
     last_read_announcement_id: str = ""
+    onboarding_completed: bool = False
     default_map_mode: str = "smt"          # "smt" or "local"
     system_name_lang: str = "zh"           # "zh" (Chinese priority, default) or "en" (English)
     default_map_zoom: float = 1.85         # 1.0 .. 3.0
@@ -178,7 +182,7 @@ class AppConfig:
     default_region_id: int = 10000066      # Perrigen Falls fallback when no char located
     show_hud_status: bool = True
     show_hud_threats: bool = False
-    ui_theme: str = "caldari_blue"         # color theme key in styles.THEME_PRESETS
+    ui_theme: str = "obsidian_white"         # color theme key in styles.THEME_PRESETS
     ui_font_family: str = "Microsoft YaHei UI"
     code_font_family: str = "Bahnschrift"
     ui_font_size: int = 13
@@ -225,6 +229,7 @@ class AppConfig:
             "update_repo": self.update_repo,
             "skipped_update_version": self.skipped_update_version,
             "last_read_announcement_id": self.last_read_announcement_id,
+            "onboarding_completed": self.onboarding_completed,
             "default_map_mode": self.default_map_mode,
             "system_name_lang": self.system_name_lang,
             "default_map_zoom": self.default_map_zoom,
@@ -291,6 +296,7 @@ class AppConfig:
             or "Aliww2468/eve-sentinel",
             skipped_update_version=str(data.get("skipped_update_version") or "").strip(),
             last_read_announcement_id=str(data.get("last_read_announcement_id") or "").strip(),
+            onboarding_completed=bool(data.get("onboarding_completed", False)),
             default_map_mode="local"
             if str(data.get("default_map_mode") or "").lower() == "local"
             else "smt",

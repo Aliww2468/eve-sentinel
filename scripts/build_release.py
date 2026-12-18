@@ -161,8 +161,12 @@ def build_all(version: str = __version__, clean: bool = True) -> Path:
 def publish_github_release(
     installer: Path, version: str, notes: str = "", patch_zip: Path | None = None
 ) -> None:
+    if not installer or not installer.exists():
+        raise FileNotFoundError(f"发布终止：缺少全量安装包：{installer}")
+    if patch_zip is None or not patch_zip.exists():
+        raise FileNotFoundError(f"发布终止：缺少增量热补丁包：{patch_zip}")
     tag = f"v{version}"
-    patch_note = f"- 增量热补丁 `{patch_zip.name}`（仅 {patch_zip.stat().st_size / 1024:.0f} KB）\n" if patch_zip else ""
+    patch_note = f"- 增量热补丁 `{patch_zip.name}`（仅 {patch_zip.stat().st_size / 1024:.0f} KB）\n"
     note_text = notes.strip() or (
         f"## EVE-Sentinel v{version}\n\n"
         f"- 65 星域 SMT 中文战术星图（支持中/英一键切换 & 30 FPS 流畅动画）\n"
@@ -173,9 +177,7 @@ def publish_github_release(
         f"### 安装说明\n"
         f"新用户下载 `{installer.name}` 运行即可；已有新版客户端的同学可直接点击内建更新自动走增量补丁！"
     )
-    assets = [str(installer)]
-    if patch_zip and patch_zip.exists():
-        assets.append(str(patch_zip))
+    assets = [str(installer), str(patch_zip)]
     run_step(
         [
             "gh",

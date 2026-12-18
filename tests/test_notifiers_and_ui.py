@@ -469,6 +469,14 @@ def test_general_default_settings_tab_persistence_and_effects(tmp_path) -> None:
         assert app.font().hintingPreference() == QFont.HintingPreference.PreferNoHinting
         assert bool(app.font().styleStrategy() & QFont.StyleStrategy.PreferAntialias)
 
+        # All 3 obsidian themes apply cleanly
+        for obs_key in ("obsidian_white", "obsidian_cyan", "obsidian_gold"):
+            idx = win.combo_ui_theme.findData(obs_key)
+            assert idx >= 0
+            win.combo_ui_theme.setCurrentIndex(idx)
+            app.processEvents()
+            assert win.starmap_view._ui_theme == obs_key
+
         # Light theme also applies cleanly and persists
         win.combo_ui_theme.setCurrentIndex(win.combo_ui_theme.findData("dawn_light"))
         app.processEvents()
@@ -481,16 +489,16 @@ def test_general_default_settings_tab_persistence_and_effects(tmp_path) -> None:
         assert reloaded.ui_font_size == 14
         assert reloaded.default_capture_mode == "window"
 
-        # Legacy theme names ("glass"/"modern"/"photon") transparently migrate to "caldari_blue"
+        # Legacy theme names ("glass"/"modern"/"photon") transparently migrate to "obsidian_white"
         legacy_raw = cfg_file.read_text(encoding="utf-8").replace('"dawn_light"', '"glass"')
         cfg_file.write_text(legacy_raw, encoding="utf-8")
-        assert load_config(path=cfg_file).ui_theme == "caldari_blue"
+        assert load_config(path=cfg_file).ui_theme == "obsidian_white"
 
-        # Reset button restores recommended defaults (minimize_to_tray=False, zoom=1.85, caldari_blue)
+        # Reset button restores recommended defaults (minimize_to_tray=False, zoom=1.85, obsidian_white)
         win._reset_general_defaults()
         assert win.chk_min_tray.isChecked() is False
         assert win.spin_def_zoom.value() == 1.85
-        assert win.combo_ui_theme.currentData() == "caldari_blue"
+        assert win.combo_ui_theme.currentData() == "obsidian_white"
     finally:
         win._really_quit = True
         win.close()

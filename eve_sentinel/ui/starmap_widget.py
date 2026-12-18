@@ -1261,11 +1261,12 @@ class TacticalStarmapWidget(QWidget):
         dynamic_ids = own_ids | set(self._threats.keys())
         threat_nodes: list[tuple[QPointF, ThreatMarker]] = []
 
-        self_accent = str(t["accent"]) if is_light else SELF_COLOR
+        self_accent = str(t.get("map_self_accent") or t["accent"])
         self_bg = QColor(str(t["map_self_bg"]))
         self_fg = QColor("#0f172a") if is_light else QColor("#ffffff")
         sel_ring = QColor("#0f172a") if is_light else QColor("#f8fafc")
-        tag_bg = QColor(255, 255, 255, 240) if is_light else QColor(8, 22, 34, 240)
+        hud_r, hud_g, hud_b, _ = t["map_hud_bg"]
+        tag_bg = QColor(255, 255, 255, 240) if is_light else QColor(hud_r, hud_g, hud_b, 240)
 
         for sid in self._visible_ids:
             if sid not in dynamic_ids:
@@ -1283,16 +1284,16 @@ class TacticalStarmapWidget(QWidget):
             if threat is not None:
                 halo = QColor(CLEAR_COLOR if threat.is_clear else SEVERITY_COLORS[threat.severity])
                 fresh = (now - threat.updated_mono) < 60 and not threat.is_clear
-                halo.setAlpha(int(65 + 115 * pulse) if fresh else 70)
-                pad = 4.0 + (4.5 * pulse if fresh else 2.0)
+                halo.setAlpha(int(42 + 72 * pulse) if fresh else 48)
+                pad = 3.0 + (3.5 * pulse if fresh else 1.5)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(halo)
                 p.drawRoundedRect(rect.adjusted(-pad, -pad, pad, pad), card_r + 3, card_r + 3)
                 threat_nodes.append((sp, threat))
             elif is_own:
                 halo = QColor(self_accent)
-                halo.setAlpha(int(50 + 70 * (1.0 - pulse)))
-                pad = 4.0 + 3.0 * pulse
+                halo.setAlpha(int(18 + 26 * (1.0 - pulse)))
+                pad = 2.5 + 2.0 * pulse
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(halo)
                 p.drawRoundedRect(rect.adjusted(-pad, -pad, pad, pad), card_r + 3, card_r + 3)
@@ -1315,7 +1316,7 @@ class TacticalStarmapWidget(QWidget):
             else:
                 fill_c = self_bg
                 text_c = self_fg
-                border_pen = QPen(QColor(self_accent), 2.1)
+                border_pen = QPen(QColor(self_accent), 1.65)
 
             p.setPen(border_pen)
             p.setBrush(fill_c)
@@ -1423,15 +1424,16 @@ class TacticalStarmapWidget(QWidget):
                 bot_c = QColor(c.red() // 5 + 10, c.green() // 5 + 8, c.blue() // 5 + 10, 245)
                 border_pen = QPen(c, 2.0)
             elif is_own:
-                top_c, bot_c = QColor("#0d3c52"), QColor("#092838")
-                border_pen = QPen(QColor(SELF_COLOR), 2.1)
+                top_c = QColor(str(t["map_self_bg"]))
+                bot_c = top_c.darker(120)
+                border_pen = QPen(QColor(str(t.get("map_self_accent") or t["accent"])), 1.65)
             elif is_ext:
                 top_c, bot_c = QColor("#1f183b"), QColor("#151129")
                 border_pen = QPen(QColor("#8b5cf6"), 1.3, Qt.PenStyle.DashLine)
             else:
-                top_c = QColor("#18273c") if is_glass else QColor("#121d2d")
-                bot_c = QColor("#101b2c") if is_glass else QColor("#121d2d")
-                bcol = "#38bdf8" if (dist is not None and dist <= 2) else ("#455f7d" if is_modern else "#2e4663")
+                top_c = QColor(str(t["map_card_bg"]))
+                bot_c = top_c
+                bcol = str(t["map_card_near"]) if (dist is not None and dist <= 2) else str(t["map_card_border"])
                 border_pen = QPen(QColor(bcol), 1.4 if (dist is not None and dist <= 2) else 1.15)
 
             p.setPen(border_pen)
@@ -1869,16 +1871,19 @@ class TacticalStarmapWidget(QWidget):
         else:
             lines.append(("○ 监控已暂停", "#fbbf24"))
 
+        pal = self._theme_palette()
+        self_col = str(pal.get("map_self_accent") or pal["accent"])
+        soft_col = str(pal["accent_soft"])
         if self._locations:
             for loc in sorted(self._locations, key=lambda x: x.character_name.lower())[:5]:
                 s = self._starmap.resolve_name(loc.system_name)
                 if s:
                     lines.append((
                         f"◆ {loc.character_name} @ {self._sys_name(s)} ({display_security(s.security):.1f}) · {self._region_name(s)}",
-                        SELF_COLOR,
+                        self_col,
                     ))
                 else:
-                    lines.append((f"◆ {loc.character_name} @ {loc.system_name}", SELF_COLOR))
+                    lines.append((f"◆ {loc.character_name} @ {loc.system_name}", self_col))
             if len(self._locations) > 5:
                 lines.append((f"… 另有 {len(self._locations) - 5} 个角色", "#94a3b8"))
         else:
@@ -1888,7 +1893,7 @@ class TacticalStarmapWidget(QWidget):
             ch_txt = "、".join(self._intel_channels[:3])
             if len(self._intel_channels) > 3:
                 ch_txt += f" 等{len(self._intel_channels)}个"
-            lines.append((f"📡 联盟频道：{ch_txt}", "#7dd3fc"))
+            lines.append((f"📡 联盟频道：{ch_txt}", soft_col))
         else:
             lines.append(("📡 联盟频道：未勾选（前往日志规则页勾选）", "#fbbf24"))
 
@@ -1972,10 +1977,13 @@ class TacticalStarmapWidget(QWidget):
         lines: list[tuple[str, str]] = [
             (f"星域：{self._region_name(s)}  ·  安等 {display_security(s.security):.1f}", "#cbd5e1")
         ]
+        pal = self._theme_palette()
+        self_col = str(pal.get("map_self_accent") or pal["accent"])
+        soft_col = str(pal["accent_soft"])
         jumps, loc, route = self._starmap.nearest_character_route(target_id, self._locations)
         if jumps is not None and loc is not None:
             if jumps == 0:
-                lines.append((f"位置：{loc.character_name} 当前所在星系", SELF_COLOR))
+                lines.append((f"位置：{loc.character_name} 当前所在星系", self_col))
             else:
                 route_names = [
                     (self._sys_name(rs) if (rs := self._starmap.get(rid)) else str(rid))
@@ -1984,7 +1992,7 @@ class TacticalStarmapWidget(QWidget):
                 suffix = f" … → {self._sys_name(s)}" if len(route) > 6 else ""
                 lines.append((
                     f"距 {loc.character_name} {jumps} 跳：{' → '.join(route_names)}{suffix}",
-                    "#7dd3fc",
+                    soft_col,
                 ))
         nbs = [self._sys_name(ns) for n in s.neighbors if (ns := self._starmap.get(n))]
         if nbs:

@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -78,6 +78,8 @@ from .announcement_dialog import AnnouncementDialog
 from .local_vision_tab import LocalVisionTab
 from .mods_tab import ModsTab
 from .notifiers_tab import NotifiersTab
+from .onboarding_tour import SpotlightTourOverlay, TourStep
+from .onboarding_wizard import OnboardingWizard
 from .starmap_widget import TacticalStarmapWidget
 from .styles import (
     APP_STYLESHEET,
@@ -157,6 +159,8 @@ class MainWindow(QMainWindow):
         self._announcement_feed: Optional[AnnouncementFeed] = None
         self._active_theme = normalize_theme_key(controller.config.ui_theme)
         self._mod_tabs: dict[str, QWidget] = {}
+        self._tour_overlay: Optional[SpotlightTourOverlay] = None
+        self._wizard_overlay: Optional[OnboardingWizard] = None
 
         self.setWindowTitle(f"EVE-Sentinel v{__version__} · 欧服宁静双通道预警终端")
         self.resize(1280, 820)
@@ -193,9 +197,12 @@ class MainWindow(QMainWindow):
             self._update_announcement_badge()
 
         # Silent startup update & announcement check (disabled in offscreen automated test runs)
-        if cfg.auto_check_updates and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        is_offscreen = os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        if cfg.auto_check_updates and not is_offscreen:
             QTimer.singleShot(3000, lambda: self._start_update_check(manual=False))
             QTimer.singleShot(3800, self._start_silent_announcement_fetch)
+        if not cfg.onboarding_completed and not is_offscreen:
+            QTimer.singleShot(450, lambda: self._open_onboarding_wizard(manual=False))
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -218,7 +225,7 @@ class MainWindow(QMainWindow):
         self.lbl_starmap_info = QLabel(
             f"星图库：{self._controller.starmap.system_count} 星系"
         )
-        self.lbl_starmap_info.setStyleSheet("color: #7dd3fc; font-weight: 600;")
+        self.lbl_starmap_info.setStyleSheet("color: #8b92a5; font-weight: 600;")
         top_bar.addWidget(self.lbl_starmap_info)
         top_bar.addStretch()
 
@@ -226,6 +233,18 @@ class MainWindow(QMainWindow):
         self.btn_announcements.setToolTip("查看来自 GitHub 的置顶公告与历次版本更新日志")
         self.btn_announcements.clicked.connect(self._open_announcement_dialog)
         top_bar.addWidget(self.btn_announcements)
+
+        self.btn_onboarding = QPushButton("🧭 新手引导")
+        self.btn_onboarding.setToolTip("随时重新打开 4 步快速配置向导，或观看主界面关键按钮高亮导览")
+        onb_menu = QMenu(self)
+        act_wiz = QAction("快速配置向导（4 步）", self)
+        act_wiz.triggered.connect(lambda: self._open_onboarding_wizard(manual=True))
+        act_tour = QAction("主界面高亮导览（20 秒）", self)
+        act_tour.triggered.connect(self._start_spotlight_tour)
+        onb_menu.addAction(act_wiz)
+        onb_menu.addAction(act_tour)
+        self.btn_onboarding.setMenu(onb_menu)
+        top_bar.addWidget(self.btn_onboarding)
 
         self.btn_toggle_run = QPushButton("暂停监控")
         self.btn_toggle_run.clicked.connect(self._toggle_running)
@@ -297,7 +316,7 @@ class MainWindow(QMainWindow):
         self.btn_status_update = QPushButton(f"v{__version__} · 检查更新")
         self.btn_status_update.setFlat(True)
         self.btn_status_update.setStyleSheet(
-            "color: #7dd3fc; padding: 2px 8px; border: none; font-size: 12px;"
+            "color: #8b92a5; padding: 2px 8px; border: none; font-size: 12px;"
         )
         self.btn_status_update.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_status_update.clicked.connect(lambda: self._start_update_check(manual=True))
@@ -435,7 +454,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.combo_focus_char)
 
         btn_self = QPushButton("◎ 回到位置")
-        btn_self.setProperty("accent", "primary")
+        btn_self.setProperty("accent", "outline")
         btn_self.setToolTip("将当前选定视角角色所在星系居中并放大到清晰战术视野")
         btn_self.clicked.connect(self._on_map_focus_self)
         bar.addWidget(btn_self)
@@ -857,11 +876,17 @@ class MainWindow(QMainWindow):
         btn_reset_def.clicked.connect(self._reset_general_defaults)
         btn_open_cfg = QPushButton("打开配置文件目录 (data/)")
         btn_open_cfg.clicked.connect(self._open_config_dir)
+        btn_replay_wiz = QPushButton("🧭 新手配置向导")
+        btn_replay_wiz.clicked.connect(lambda: self._open_onboarding_wizard(manual=True))
+        btn_replay_tour = QPushButton("🔦 主界面高亮导览")
+        btn_replay_tour.clicked.connect(self._start_spotlight_tour)
         btn_apply_now = QPushButton("立即保存并应用")
         btn_apply_now.setProperty("accent", "primary")
         btn_apply_now.clicked.connect(self._save_all_settings)
         act_row.addWidget(btn_reset_def)
         act_row.addWidget(btn_open_cfg)
+        act_row.addWidget(btn_replay_wiz)
+        act_row.addWidget(btn_replay_tour)
         act_row.addStretch()
         act_row.addWidget(btn_apply_now)
         layout.addLayout(act_row)
@@ -998,6 +1023,7 @@ class MainWindow(QMainWindow):
             update_repo=self.edit_update_repo.text().strip() or "Aliww2468/eve-sentinel",
             skipped_update_version=self._controller.config.skipped_update_version,
             last_read_announcement_id=self._controller.config.last_read_announcement_id,
+            onboarding_completed=self._controller.config.onboarding_completed,
             default_map_mode=str(self.combo_def_map_mode.currentData() or "smt"),
             system_name_lang=str(self.combo_name_lang.currentData() or "zh"),
             default_map_zoom=round(self.spin_def_zoom.value(), 2),
@@ -1097,11 +1123,11 @@ class MainWindow(QMainWindow):
         self.starmap_view.set_visual_theme(
             theme=resolved, ui_font=ui_font, code_font=code_font, font_size=font_size
         )
-        accent_soft = str(pal["accent_soft"])
-        self.lbl_starmap_info.setStyleSheet(f"color: {accent_soft}; font-weight: 600;")
+        muted_col = str(pal["text_muted"])
+        self.lbl_starmap_info.setStyleSheet(f"color: {muted_col}; font-weight: 600;")
         if self._latest_release is None:
             self.btn_status_update.setStyleSheet(
-                f"color: {accent_soft}; padding: 2px 8px; border: none;"
+                f"color: {muted_col}; padding: 2px 8px; border: none;"
             )
         else:
             upd_col = "#15803d" if is_light else "#4ade80"
@@ -1377,6 +1403,147 @@ class MainWindow(QMainWindow):
             self._mark_announcement_read(self._announcement_feed)
         dlg.exec()
 
+    def _rect_of_widget(self, w: Optional[QWidget]) -> Optional[QRect]:
+        if w is None or not w.isVisible():
+            return None
+        tl = self.mapFromGlobal(w.mapToGlobal(QPoint(0, 0)))
+        return QRect(tl, w.size())
+
+    def _rect_of_tab(self, index: int) -> Optional[QRect]:
+        bar = self.tabs.tabBar()
+        if not bar.isVisible() or index < 0 or index >= bar.count():
+            return None
+        r = bar.tabRect(index)
+        tl = self.mapFromGlobal(bar.mapToGlobal(r.topLeft()))
+        return QRect(tl, r.size())
+
+    def _open_onboarding_wizard(self, manual: bool = False) -> None:
+        if self._tour_overlay is not None:
+            self._tour_overlay.finish_tour()
+            self._tour_overlay = None
+        if self._wizard_overlay is not None:
+            self._wizard_overlay.close_overlay()
+            self._wizard_overlay = None
+
+        step_hooks = [
+            (
+                lambda: self.tabs.setCurrentIndex(0),
+                lambda: [r for r in (self._rect_of_widget(self.btn_onboarding),) if r is not None],
+            ),
+            (
+                lambda: self.tabs.setCurrentIndex(2),
+                lambda: [r for r in (self._rect_of_tab(2),) if r is not None],
+            ),
+            (
+                lambda: self.tabs.setCurrentIndex(1),
+                lambda: [r for r in (self._rect_of_tab(1),) if r is not None],
+            ),
+            (
+                lambda: self.tabs.setCurrentIndex(3),
+                lambda: [
+                    r
+                    for r in (self._rect_of_tab(3), self._rect_of_widget(self.btn_guard))
+                    if r is not None
+                ],
+            ),
+        ]
+
+        def _on_done(applied: bool, start_tour: bool) -> None:
+            self._wizard_overlay = None
+            self.tabs.setCurrentIndex(0)
+            if applied:
+                self._sync_ui_after_onboarding()
+            if start_tour:
+                QTimer.singleShot(80, self._start_spotlight_tour)
+            elif manual and applied:
+                self.statusBar().showMessage("新手引导配置已保存并应用")
+
+        self._wizard_overlay = OnboardingWizard(
+            controller=self._controller,
+            host_window=self,
+            hide_main_window=self.hide,
+            show_main_window=self._restore_from_pick,
+            step_hooks=step_hooks,
+            on_finished=_on_done,
+        )
+
+    def _sync_ui_after_onboarding(self) -> None:
+        cfg = self._controller.config
+        self.edit_log_dir.setText(cfg.log_dir)
+        self._scan_channels_to_list()
+        self.spin_jumps_high.setValue(cfg.alert_jumps_high)
+        self.vision_tab.set_zones(cfg.local_zones)
+        self.notifiers_tab.sync_from_config(cfg.notifiers)
+        self._sync_hud_from_config()
+
+    def _start_spotlight_tour(self) -> None:
+        if self._wizard_overlay is not None:
+            self._wizard_overlay.close_overlay()
+            self._wizard_overlay = None
+        if self._tour_overlay is not None:
+            self._tour_overlay.finish_tour()
+            self._tour_overlay = None
+
+        ensure_dash = lambda: self.tabs.setCurrentIndex(0)
+        steps = [
+            TourStep(
+                target_getter=lambda: self.btn_guard,
+                title="① 离席驻守（手机推送开关）",
+                description=(
+                    "平时在电脑前保持关闭：只在电脑上看星图、听播报，不打扰手机。\n"
+                    "离开电脑前点亮它：遇到危险预警会自动强提醒到你的手机。"
+                ),
+                before_show=ensure_dash,
+            ),
+            TourStep(
+                target_getter=lambda: self.starmap_view,
+                title="② 战术星图（一眼看清自己和红名）",
+                description=(
+                    "你的角色位置、联盟报点红名和星门跳数都会直接标在这张图上。\n"
+                    "滚轮可缩放、左键可拖动、点星系看详情，左上/右上浮层可随时收起。"
+                ),
+                before_show=ensure_dash,
+            ),
+            TourStep(
+                target_getter=lambda: [self.btn_sim_intel, self.btn_sim_local],
+                title="③ 一键模拟演练（含红色「模拟本地进敌」）",
+                description=(
+                    "这里照亮的两个按钮分别是「模拟联盟预警」和红色「模拟本地进敌」。\n"
+                    "配好后直接点红色按钮，立刻测试警报声、星图红闪和手机推送！想临时安静可点左侧「静音声音」。"
+                ),
+                before_show=ensure_dash,
+            ),
+            TourStep(
+                target_getter=lambda: self.tabs.tabBar(),
+                title="④ 顶部 6 大功能页签",
+                description=(
+                    "随时切换各功能页：多开 Local 框选识别、联盟频道与声音规则、"
+                    "手机与 IM 推送中心、主题配色/通用设置，以及 Mod 扩展中心。"
+                ),
+                before_show=ensure_dash,
+            ),
+            TourStep(
+                target_getter=lambda: [self.btn_announcements, self.btn_onboarding],
+                title="⑤ 公告栏与新手引导",
+                description=(
+                    "「公告栏」可看每次版本更新内容；点旁边的「新手引导」可随时"
+                    "重新运行 4 步配置向导或再次观看本导览。"
+                ),
+                before_show=ensure_dash,
+            ),
+        ]
+
+        def _done() -> None:
+            self._tour_overlay = None
+            self.statusBar().showMessage("主界面导览已完成，祝飞行安全 o7")
+
+        self._tour_overlay = SpotlightTourOverlay(
+            host_window=self,
+            steps=steps,
+            theme_key=self._active_theme,
+            on_finished=_done,
+        )
+
     def _sync_hud_from_config(self) -> None:
         cfg = self._controller.config
         self.starmap_view.set_intel_channels(cfg.intel_channels)
@@ -1473,9 +1640,9 @@ class MainWindow(QMainWindow):
     def _apply_run_badge_style(self, running: bool) -> None:
         is_light = bool(get_theme_palette(self._active_theme)["is_light"])
         if running:
-            bg, fg, bd = ("#dcfce7", "#166534", "#16a34a") if is_light else ("#14532d", "#86efac", "#22c55e")
+            bg, fg, bd = ("#dcfce7", "#166534", "#16a34a") if is_light else ("#0f1512", "#69c98c", "#1b4d30")
         else:
-            bg, fg, bd = ("#fef3c7", "#92400e", "#d97706") if is_light else ("#3f2b0d", "#fcd34d", "#f59e0b")
+            bg, fg, bd = ("#fef3c7", "#92400e", "#d97706") if is_light else ("#1a140d", "#d9b061", "#63481c")
         self.lbl_run_badge.setStyleSheet(
             f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
             "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
@@ -1669,7 +1836,7 @@ class MainWindow(QMainWindow):
     def _apply_map_mode_ui(self, mode: str) -> None:
         is_smt = mode == "smt"
         for btn, active in ((self.btn_mode_smt, is_smt), (self.btn_mode_local, not is_smt)):
-            btn.setProperty("accent", "primary" if active else "")
+            btn.setProperty("accent", "outline" if active else "")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         self.lbl_region.setVisible(is_smt)

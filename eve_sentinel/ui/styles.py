@@ -9,194 +9,337 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 
 LEGACY_THEME_ALIASES: dict[str, str] = {
-    "modern": "caldari_blue",
-    "glass": "caldari_blue",
-    "photon": "caldari_blue",
+    "modern": "obsidian_white",
+    "glass": "obsidian_white",
+    "photon": "obsidian_white",
 }
 
-DEFAULT_THEME_KEY = "caldari_blue"
+DEFAULT_THEME_KEY = "obsidian_white"
 
-# Fixed soft-modern rounded geometry (柔和现代战术风) paired with 6 distinct color palettes
+# Unified soft-modern rounded geometry paired with pure obsidian & faction dark palettes
 THEME_PRESETS: dict[str, dict[str, object]] = {
-    "caldari_blue": {
-        "label": "深空舰桥蓝（默认）",
+    "obsidian_white": {
+        "label": "曜石月白（极简黑白微光 · 推荐）",
         "is_light": False,
-        "bg": "#090e16",
-        "pane_bg": "#0d1420",
-        "card_bg": "#111b2a",
-        "input_bg": "#0a1019",
-        "tab_tray_bg": "#0c1421",
-        "border": "#1e324a",
-        "border_soft": "#162436",
-        "btn_bg": "#152336",
-        "btn_hover": "#1d324c",
-        "btn_pressed": "#0f1d2e",
-        "btn_border": "#2a4361",
-        "accent": "#38bdf8",
-        "accent_strong": "#0284c7",
-        "accent_hover": "#0369a1",
-        "accent_soft": "#7dd3fc",
-        "accent_bg": "#17314d",
-        "text": "#e2e8f0",
-        "text_bright": "#f8fafc",
-        "text_muted": "#94a3b8",
-        "table_alt": "#0e1623",
-        "header_bg": "#132032",
-        "map_bg_inner": "#0d1a2b",
-        "map_bg_outer": "#05080d",
-        "map_grid": (56, 189, 248, 15),
-        "map_edge": "#33506f",
-        "map_card_bg": "#121d2d",
-        "map_card_border": "#3f5875",
-        "map_card_near": "#38bdf8",
-        "map_card_text": "#e2e8f0",
-        "map_hud_bg": (9, 15, 25, 228),
-        "map_hud_border": (56, 189, 248, 88),
-        "map_self_bg": "#0d3c52",
+        "bg": "#08090c",
+        "pane_bg": "#0c0d11",
+        "card_bg": "#121318",
+        "input_bg": "#0a0b0f",
+        "tab_tray_bg": "#0d0e13",
+        "border": "#22252e",
+        "border_soft": "#181a22",
+        "btn_bg": "#15171e",
+        "btn_hover": "#1f222c",
+        "btn_pressed": "#0d0e13",
+        "btn_border": "#282c38",
+        "accent": "#9aa3b5",
+        "accent_strong": "#262b38",
+        "accent_hover": "#32394a",
+        "accent_soft": "#b8c0cf",
+        "accent_bg": "#171a22",
+        "primary_fg": "#e8ecf4",
+        "primary_border": "#7a8499",
+        "check_bg": "#5d677d",
+        "check_icon": "#eef1f6",
+        "text": "#c4c9d4",
+        "text_bright": "#e2e6ef",
+        "text_muted": "#72788a",
+        "table_alt": "#0e1015",
+        "header_bg": "#111319",
+        "map_bg_inner": "#0d0f14",
+        "map_bg_outer": "#050608",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#2a2f3c",
+        "map_card_bg": "#13151c",
+        "map_card_border": "#262a36",
+        "map_card_near": "#5a6275",
+        "map_card_text": "#c4c9d4",
+        "map_hud_bg": (11, 12, 16, 232),
+        "map_hud_border": (255, 255, 255, 26),
+        "map_self_bg": "#1f2430",
+        "map_self_accent": "#aeb7c9",
+    },
+    "obsidian_cyan": {
+        "label": "曜石冰青（极夜雷达微光）",
+        "is_light": False,
+        "bg": "#08090c",
+        "pane_bg": "#0c0d11",
+        "card_bg": "#121318",
+        "input_bg": "#0a0b0f",
+        "tab_tray_bg": "#0d0e13",
+        "border": "#22252e",
+        "border_soft": "#181a22",
+        "btn_bg": "#15171e",
+        "btn_hover": "#1f222c",
+        "btn_pressed": "#0d0e13",
+        "btn_border": "#282c38",
+        "accent": "#52b8c9",
+        "accent_strong": "#17323b",
+        "accent_hover": "#1e424e",
+        "accent_soft": "#85c7d4",
+        "accent_bg": "#121a20",
+        "primary_fg": "#d7f4f8",
+        "primary_border": "#489fb0",
+        "check_bg": "#2c7c8c",
+        "check_icon": "#eef8fa",
+        "text": "#c4c9d4",
+        "text_bright": "#e2e6ef",
+        "text_muted": "#72788a",
+        "table_alt": "#0e1015",
+        "header_bg": "#111319",
+        "map_bg_inner": "#0d0f14",
+        "map_bg_outer": "#050608",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#2a2f3c",
+        "map_card_bg": "#13151c",
+        "map_card_border": "#262a36",
+        "map_card_near": "#3a7f8c",
+        "map_card_text": "#c4c9d4",
+        "map_hud_bg": (11, 12, 16, 232),
+        "map_hud_border": (255, 255, 255, 26),
+        "map_self_bg": "#112831",
+        "map_self_accent": "#5cc2d1",
+    },
+    "obsidian_gold": {
+        "label": "曜石星辉（黑金仪表微光）",
+        "is_light": False,
+        "bg": "#08090c",
+        "pane_bg": "#0c0d11",
+        "card_bg": "#121318",
+        "input_bg": "#0a0b0f",
+        "tab_tray_bg": "#0d0e13",
+        "border": "#22252e",
+        "border_soft": "#181a22",
+        "btn_bg": "#15171e",
+        "btn_hover": "#1f222c",
+        "btn_pressed": "#0d0e13",
+        "btn_border": "#282c38",
+        "accent": "#c29b4a",
+        "accent_strong": "#302615",
+        "accent_hover": "#3f321c",
+        "accent_soft": "#cfb786",
+        "accent_bg": "#1c170d",
+        "primary_fg": "#f5e8cc",
+        "primary_border": "#a8843c",
+        "check_bg": "#8c6e32",
+        "check_icon": "#f8f1e1",
+        "text": "#c4c9d4",
+        "text_bright": "#e2e6ef",
+        "text_muted": "#72788a",
+        "table_alt": "#0e1015",
+        "header_bg": "#111319",
+        "map_bg_inner": "#0d0f14",
+        "map_bg_outer": "#050608",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#2a2f3c",
+        "map_card_bg": "#13151c",
+        "map_card_border": "#262a36",
+        "map_card_near": "#7d6431",
+        "map_card_text": "#c4c9d4",
+        "map_hud_bg": (11, 12, 16, 232),
+        "map_hud_border": (255, 255, 255, 26),
+        "map_self_bg": "#261e10",
+        "map_self_accent": "#c9a353",
+    },
+    "caldari_blue": {
+        "label": "深空舰桥蓝",
+        "is_light": False,
+        "bg": "#080a0e",
+        "pane_bg": "#0c0f15",
+        "card_bg": "#11151d",
+        "input_bg": "#090c11",
+        "tab_tray_bg": "#0c0f15",
+        "border": "#1e2736",
+        "border_soft": "#161d29",
+        "btn_bg": "#141923",
+        "btn_hover": "#1d2433",
+        "btn_pressed": "#0d1118",
+        "btn_border": "#283347",
+        "accent": "#4aa3d8",
+        "accent_strong": "#173145",
+        "accent_hover": "#1f425c",
+        "accent_soft": "#a8b8cc",
+        "accent_bg": "#111c28",
+        "primary_fg": "#dfeaf5",
+        "primary_border": "#428cb8",
+        "check_bg": "#2b6b94",
+        "text": "#c4ccd8",
+        "text_bright": "#e2e8f0",
+        "text_muted": "#788496",
+        "table_alt": "#0d1118",
+        "header_bg": "#111620",
+        "map_bg_inner": "#0c1017",
+        "map_bg_outer": "#050609",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#2a3344",
+        "map_card_bg": "#12161f",
+        "map_card_border": "#263042",
+        "map_card_near": "#3a7ca6",
+        "map_card_text": "#c6cedb",
+        "map_hud_bg": (10, 13, 18, 232),
+        "map_hud_border": (74, 163, 216, 40),
+        "map_self_bg": "#102838",
+        "map_self_accent": "#57a9db",
     },
     "amarr_gold": {
         "label": "艾玛鎏金殿堂",
         "is_light": False,
-        "bg": "#110e0a",
-        "pane_bg": "#17120c",
-        "card_bg": "#1d170f",
-        "input_bg": "#120e09",
-        "tab_tray_bg": "#16110b",
-        "border": "#3c2e1c",
-        "border_soft": "#2c2215",
-        "btn_bg": "#261e13",
-        "btn_hover": "#352919",
-        "btn_pressed": "#1a140d",
-        "btn_border": "#523e24",
-        "accent": "#fbbf24",
-        "accent_strong": "#d97706",
-        "accent_hover": "#b45309",
-        "accent_soft": "#fcd34d",
-        "accent_bg": "#3b2a12",
-        "text": "#f3ead8",
-        "text_bright": "#fffbeb",
-        "text_muted": "#b8a689",
-        "table_alt": "#18130d",
-        "header_bg": "#221a10",
-        "map_bg_inner": "#21190e",
-        "map_bg_outer": "#0c0906",
-        "map_grid": (251, 191, 36, 16),
-        "map_edge": "#634c2c",
-        "map_card_bg": "#211a10",
-        "map_card_border": "#5c4628",
-        "map_card_near": "#fbbf24",
-        "map_card_text": "#f5ecd9",
-        "map_hud_bg": (22, 17, 11, 232),
-        "map_hud_border": (251, 191, 36, 95),
-        "map_self_bg": "#3b2c0d",
+        "bg": "#0b0907",
+        "pane_bg": "#100d0a",
+        "card_bg": "#16120e",
+        "input_bg": "#0d0a08",
+        "tab_tray_bg": "#0f0c09",
+        "border": "#2d2418",
+        "border_soft": "#221b12",
+        "btn_bg": "#1a150f",
+        "btn_hover": "#251e15",
+        "btn_pressed": "#120e0a",
+        "btn_border": "#3b2f1f",
+        "accent": "#cfa042",
+        "accent_strong": "#332612",
+        "accent_hover": "#443318",
+        "accent_soft": "#cfc2ad",
+        "accent_bg": "#1f180d",
+        "primary_fg": "#f2e5cb",
+        "primary_border": "#a68035",
+        "check_bg": "#8c6925",
+        "text": "#cfc6b6",
+        "text_bright": "#efe6d5",
+        "text_muted": "#8c7f6b",
+        "table_alt": "#120f0b",
+        "header_bg": "#16120d",
+        "map_bg_inner": "#110e0a",
+        "map_bg_outer": "#060504",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#3d3120",
+        "map_card_bg": "#17130e",
+        "map_card_border": "#362b1b",
+        "map_card_near": "#87692e",
+        "map_card_text": "#d4cab8",
+        "map_hud_bg": (14, 11, 8, 232),
+        "map_hud_border": (207, 160, 66, 42),
+        "map_self_bg": "#291e0b",
+        "map_self_accent": "#cfa042",
     },
     "gallente_emerald": {
         "label": "盖伦特翡翠星云",
         "is_light": False,
-        "bg": "#071213",
-        "pane_bg": "#0b191b",
-        "card_bg": "#0f2123",
-        "input_bg": "#081416",
-        "tab_tray_bg": "#0a1719",
-        "border": "#1b3d40",
-        "border_soft": "#142e31",
-        "btn_bg": "#132c2f",
-        "btn_hover": "#1a3c40",
-        "btn_pressed": "#0d2022",
-        "btn_border": "#265357",
-        "accent": "#34d399",
-        "accent_strong": "#059669",
-        "accent_hover": "#047857",
-        "accent_soft": "#6ee7b7",
-        "accent_bg": "#113832",
-        "text": "#dff5f0",
-        "text_bright": "#f0fdfa",
-        "text_muted": "#8ab4ae",
-        "table_alt": "#0c1b1d",
-        "header_bg": "#112629",
-        "map_bg_inner": "#0c2224",
-        "map_bg_outer": "#050d0e",
-        "map_grid": (52, 211, 153, 15),
-        "map_edge": "#2a5d5b",
-        "map_card_bg": "#102426",
-        "map_card_border": "#2f5f61",
-        "map_card_near": "#34d399",
-        "map_card_text": "#e2f7f3",
-        "map_hud_bg": (9, 22, 24, 230),
-        "map_hud_border": (52, 211, 153, 92),
-        "map_self_bg": "#0c3d37",
+        "bg": "#070b0b",
+        "pane_bg": "#0b1112",
+        "card_bg": "#0f1718",
+        "input_bg": "#080d0e",
+        "tab_tray_bg": "#0a1011",
+        "border": "#192d2f",
+        "border_soft": "#132224",
+        "btn_bg": "#121d1f",
+        "btn_hover": "#18282b",
+        "btn_pressed": "#0c1415",
+        "btn_border": "#223b3e",
+        "accent": "#43ad86",
+        "accent_strong": "#123028",
+        "accent_hover": "#194035",
+        "accent_soft": "#b6d4cc",
+        "accent_bg": "#0f201d",
+        "primary_fg": "#d7f0e9",
+        "primary_border": "#399171",
+        "check_bg": "#267358",
+        "text": "#c1d6d0",
+        "text_bright": "#dff0eb",
+        "text_muted": "#728f89",
+        "table_alt": "#0c1314",
+        "header_bg": "#10191a",
+        "map_bg_inner": "#0b1213",
+        "map_bg_outer": "#040707",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#213a39",
+        "map_card_bg": "#10191a",
+        "map_card_border": "#213638",
+        "map_card_near": "#307a60",
+        "map_card_text": "#c3d9d3",
+        "map_hud_bg": (9, 14, 15, 232),
+        "map_hud_border": (67, 173, 134, 42),
+        "map_self_bg": "#0e2925",
+        "map_self_accent": "#4ab890",
     },
     "minmatar_crimson": {
         "label": "米玛塔尔赤铜战舰",
         "is_light": False,
-        "bg": "#120c0c",
-        "pane_bg": "#191111",
-        "card_bg": "#211616",
-        "input_bg": "#140d0d",
-        "tab_tray_bg": "#170f0f",
-        "border": "#422726",
-        "border_soft": "#301d1c",
-        "btn_bg": "#2b1b1a",
-        "btn_hover": "#3b2422",
-        "btn_pressed": "#1d1211",
-        "btn_border": "#593533",
-        "accent": "#fb923c",
-        "accent_strong": "#ea580c",
-        "accent_hover": "#c2410c",
-        "accent_soft": "#fdba74",
-        "accent_bg": "#422216",
-        "text": "#f3e5e2",
-        "text_bright": "#fff7ed",
-        "text_muted": "#b89690",
-        "table_alt": "#1a1212",
-        "header_bg": "#261817",
-        "map_bg_inner": "#241414",
-        "map_bg_outer": "#0d0808",
-        "map_grid": (251, 146, 60, 15),
-        "map_edge": "#693f3b",
-        "map_card_bg": "#231717",
-        "map_card_border": "#613a36",
-        "map_card_near": "#fb923c",
-        "map_card_text": "#f5e6e3",
-        "map_hud_bg": (24, 15, 15, 232),
-        "map_hud_border": (251, 146, 60, 95),
-        "map_self_bg": "#3d2213",
+        "bg": "#0b0808",
+        "pane_bg": "#110c0c",
+        "card_bg": "#171111",
+        "input_bg": "#0d0909",
+        "tab_tray_bg": "#0f0b0b",
+        "border": "#301f1e",
+        "border_soft": "#241716",
+        "btn_bg": "#1c1413",
+        "btn_hover": "#281b1a",
+        "btn_pressed": "#130d0c",
+        "btn_border": "#402927",
+        "accent": "#cc7d43",
+        "accent_strong": "#361e14",
+        "accent_hover": "#47271a",
+        "accent_soft": "#d4bfba",
+        "accent_bg": "#241510",
+        "primary_fg": "#f2dfd8",
+        "primary_border": "#a66435",
+        "check_bg": "#874e26",
+        "text": "#d4c5c1",
+        "text_bright": "#ede2df",
+        "text_muted": "#8c7672",
+        "table_alt": "#130e0e",
+        "header_bg": "#181111",
+        "map_bg_inner": "#130c0c",
+        "map_bg_outer": "#060404",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#3e2926",
+        "map_card_bg": "#181111",
+        "map_card_border": "#382523",
+        "map_card_near": "#8a5630",
+        "map_card_text": "#d6c8c5",
+        "map_hud_bg": (15, 10, 10, 232),
+        "map_hud_border": (204, 125, 67, 42),
+        "map_self_bg": "#29180f",
+        "map_self_accent": "#cc7d43",
     },
     "triglavian_violet": {
         "label": "三神裔星渊紫",
         "is_light": False,
-        "bg": "#0c0916",
-        "pane_bg": "#120e21",
-        "card_bg": "#17122b",
-        "input_bg": "#0e0a1a",
-        "tab_tray_bg": "#100c1e",
-        "border": "#302554",
-        "border_soft": "#241c40",
-        "btn_bg": "#1f1838",
-        "btn_hover": "#2b214d",
-        "btn_pressed": "#151026",
-        "btn_border": "#423370",
-        "accent": "#c084fc",
-        "accent_strong": "#9333ea",
-        "accent_hover": "#7e22ce",
-        "accent_soft": "#d8b4fe",
-        "accent_bg": "#2d1d4d",
-        "text": "#ebe5fa",
-        "text_bright": "#faf5ff",
-        "text_muted": "#a294c2",
-        "table_alt": "#130f24",
-        "header_bg": "#1c1633",
-        "map_bg_inner": "#1a1333",
-        "map_bg_outer": "#08060f",
-        "map_grid": (192, 132, 252, 16),
-        "map_edge": "#4c3c78",
-        "map_card_bg": "#18132e",
-        "map_card_border": "#493973",
-        "map_card_near": "#c084fc",
-        "map_card_text": "#ede7fb",
-        "map_hud_bg": (17, 13, 31, 232),
-        "map_hud_border": (192, 132, 252, 95),
-        "map_self_bg": "#281b4d",
+        "bg": "#08070c",
+        "pane_bg": "#0c0a14",
+        "card_bg": "#110e1b",
+        "input_bg": "#09080f",
+        "tab_tray_bg": "#0b0912",
+        "border": "#241e3a",
+        "border_soft": "#1b162b",
+        "btn_bg": "#161224",
+        "btn_hover": "#1f1933",
+        "btn_pressed": "#0f0c18",
+        "btn_border": "#30274d",
+        "accent": "#a474d6",
+        "accent_strong": "#281b3d",
+        "accent_hover": "#352452",
+        "accent_soft": "#ccc1df",
+        "accent_bg": "#1b132b",
+        "primary_fg": "#e8dff5",
+        "primary_border": "#875eb3",
+        "check_bg": "#684491",
+        "text": "#cec7de",
+        "text_bright": "#e9e2f5",
+        "text_muted": "#827899",
+        "table_alt": "#0e0b17",
+        "header_bg": "#120f1e",
+        "map_bg_inner": "#0f0c19",
+        "map_bg_outer": "#050408",
+        "map_grid": (255, 255, 255, 7),
+        "map_edge": "#33294d",
+        "map_card_bg": "#13101f",
+        "map_card_border": "#2e2545",
+        "map_card_near": "#75529c",
+        "map_card_text": "#d2cbe0",
+        "map_hud_bg": (12, 9, 19, 232),
+        "map_hud_border": (164, 116, 214, 42),
+        "map_self_bg": "#201638",
+        "map_self_accent": "#a474d6",
     },
     "dawn_light": {
         "label": "晨曦明净浅色",
@@ -233,6 +376,8 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "map_hud_bg": (255, 255, 255, 236),
         "map_hud_border": (2, 132, 199, 110),
         "map_self_bg": "#e0f2fe",
+        "map_self_accent": "#0284c7",
+        "primary_fg": "#ffffff",
     },
 }
 
@@ -320,18 +465,29 @@ def build_stylesheet(
     r_tab = 8
     r_pane = 10
 
-    danger_bg = "#fee2e2" if is_light else "#7f1d1d"
-    danger_hover = "#fecaca" if is_light else "#991b1b"
-    danger_fg = "#991b1b" if is_light else "#fee2e2"
-    success_bg = "#dcfce7" if is_light else "#14532d"
-    success_fg = "#166534" if is_light else "#dcfce7"
-    guard_bg = "#fef3c7" if is_light else "#78350f"
-    guard_hover = "#fde68a" if is_light else "#92400e"
-    guard_fg = "#92400e" if is_light else "#fef3c7"
+    danger_bg = "#fee2e2" if is_light else "#181216"
+    danger_hover = "#fecaca" if is_light else "#26171c"
+    danger_fg = "#991b1b" if is_light else "#e5a3a8"
+    danger_bd = "#ef4444" if is_light else "#9f353d"
+    success_bg = "#dcfce7" if is_light else "#0f1512"
+    success_fg = "#166534" if is_light else "#75c997"
+    success_bd = "#22c55e" if is_light else "#266e46"
+    guard_bg = "#fef3c7" if is_light else "#1a1610"
+    guard_hover = "#fde68a" if is_light else "#282013"
+    guard_fg = "#92400e" if is_light else "#e6cb93"
+    guard_bd = "#f59e0b" if is_light else "#9e7024"
     tooltip_bg = "#ffffff" if is_light else str(t["pane_bg"])
-    check_bg = str(t["accent_strong"])
+    check_bg = str(t.get("check_bg") or t["accent_strong"])
+    check_icon = str(t.get("check_icon") or "#ffffff")
+    primary_fg = str(t.get("primary_fg") or "#ffffff")
+    primary_bd = str(t.get("primary_border") or t["accent"])
     spin_btn_bg = str(t["btn_bg"])
-    icons = _ensure_ui_icons(str(t["text_muted"]), "#ffffff")
+    icons = _ensure_ui_icons(str(t["text_muted"]), check_icon)
+    tab_sel_border = (
+        f"border: 1px solid {t['accent']};"
+        if is_light
+        else f"border: none; border-bottom: 2px solid {t['accent']};"
+    )
 
     return f"""
 QMainWindow, QDialog, QWidget {{
@@ -368,7 +524,8 @@ QTabBar {{
 QTabBar::tab {{
     background-color: transparent;
     color: {t["text_muted"]};
-    border: 1px solid transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
     padding: 7px 18px;
     margin: 2px 3px;
     border-radius: {r_tab}px;
@@ -378,7 +535,7 @@ QTabBar::tab {{
 QTabBar::tab:selected {{
     background-color: {t["accent_bg"]};
     color: {t["text_bright"]};
-    border: 1px solid {t["accent"]};
+    {tab_sel_border}
 }}
 
 QTabBar::tab:hover:!selected {{
@@ -431,17 +588,30 @@ QPushButton:checked {{
 
 QPushButton[accent="primary"] {{
     background-color: {t["accent_strong"]};
-    border-color: {t["accent"]};
-    color: #ffffff;
+    border-color: {primary_bd};
+    color: {primary_fg};
+    font-weight: 700;
 }}
 
 QPushButton[accent="primary"]:hover {{
     background-color: {t["accent_hover"]};
+    color: {primary_fg};
+}}
+
+QPushButton[accent="outline"] {{
+    background-color: {t["accent_bg"]};
+    border-color: {t["accent"]};
+    color: {t["text_bright"]};
+}}
+
+QPushButton[accent="outline"]:hover {{
+    background-color: {t["btn_hover"]};
+    border-color: {t["accent"]};
 }}
 
 QPushButton[accent="danger"] {{
     background-color: {danger_bg};
-    border-color: #ef4444;
+    border-color: {danger_bd};
     color: {danger_fg};
 }}
 
@@ -451,19 +621,19 @@ QPushButton[accent="danger"]:hover {{
 
 QPushButton[accent="success"] {{
     background-color: {success_bg};
-    border-color: #22c55e;
+    border-color: {success_bd};
     color: {success_fg};
 }}
 
 QPushButton[accent="guard"] {{
     background-color: {guard_bg};
-    border-color: #f59e0b;
+    border-color: {guard_bd};
     color: {guard_fg};
 }}
 
 QPushButton[accent="guard"]:hover {{
     background-color: {guard_hover};
-    border-color: #fbbf24;
+    border-color: {guard_bd};
 }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QTextEdit, QPlainTextEdit {{
@@ -473,7 +643,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QTextEdit, QPlainTextEdit {{
     border-radius: {r_input}px;
     padding: 5px 10px;
     selection-background-color: {t["accent_strong"]};
-    selection-color: #ffffff;
+    selection-color: {primary_fg};
 }}
 
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QTextEdit:focus, QPlainTextEdit:focus {{
@@ -533,7 +703,7 @@ QComboBox QAbstractItemView {{
     border-radius: {r_input}px;
     padding: 4px;
     selection-background-color: {t["accent_strong"]};
-    selection-color: #ffffff;
+    selection-color: {primary_fg};
     outline: 0;
 }}
 

@@ -357,6 +357,52 @@ class NotifiersTab(QWidget):
             ),
         )
 
+    def sync_from_config(self, cfg: NotifiersConfig) -> None:
+        """Refresh UI widgets from an updated NotifiersConfig without recreating the tab."""
+        self.bark_en.setChecked(cfg.bark.enabled)
+        self.bark_server.setText(cfg.bark.server_url)
+        self.bark_key.setText(cfg.bark.device_key)
+        self.bark_sound.setText(cfg.bark.sound)
+        self.bark_group.setText(cfg.bark.group)
+        self.bark_level_crit.setCurrentText(cfg.bark.level_critical)
+        self.bark_vol.setValue(cfg.bark.volume)
+        idx_b = self.bark_min.findData(cfg.bark.min_severity)
+        if idx_b >= 0:
+            self.bark_min.setCurrentIndex(idx_b)
+
+        self.ntfy_en.setChecked(cfg.ntfy.enabled)
+        self.ntfy_server.setText(cfg.ntfy.server_url)
+        self.ntfy_topic.setText(cfg.ntfy.topic)
+        self.ntfy_token.setText(cfg.ntfy.token)
+        self.ntfy_prio_crit.setValue(max(1, min(5, int(cfg.ntfy.priority_critical))))
+        idx_n = self.ntfy_min.findData(cfg.ntfy.min_severity)
+        if idx_n >= 0:
+            self.ntfy_min.setCurrentIndex(idx_n)
+
+        self.dc_en.setChecked(cfg.discord.enabled)
+        self.dc_url.setText(cfg.discord.webhook_url)
+        self.dc_mention.setText(cfg.discord.mention)
+        self.tg_en.setChecked(cfg.telegram.enabled)
+        self.tg_token.setText(cfg.telegram.bot_token)
+        self.tg_chat_id.setText(cfg.telegram.chat_id)
+        self.tg_api.setText(cfg.telegram.api_base)
+        self.pp_en.setChecked(cfg.pushplus.enabled)
+        self.pp_token.setText(cfg.pushplus.token)
+        self.pp_topic.setText(cfg.pushplus.topic)
+        self.pp_channel.setCurrentText(cfg.pushplus.channel)
+        self.fs_en.setChecked(cfg.feishu.enabled)
+        self.fs_url.setText(cfg.feishu.webhook_url)
+        self.fs_secret.setText(cfg.feishu.secret)
+        self.dt_en.setChecked(cfg.dingtalk.enabled)
+        self.dt_url.setText(cfg.dingtalk.webhook_url)
+        self.dt_secret.setText(cfg.dingtalk.secret)
+        self.wc_en.setChecked(cfg.wecom.enabled)
+        self.wc_url.setText(cfg.wecom.webhook_url)
+        self.qq_en.setChecked(cfg.qq_onebot.enabled)
+        self.qq_base.setText(cfg.qq_onebot.api_base)
+        self.qq_token.setText(cfg.qq_onebot.access_token)
+        self.qq_target.setText(cfg.qq_onebot.target_id)
+
     def _send_test(self, provider_key: str) -> None:
         lbl = self._status_labels.get(provider_key)
         if lbl:

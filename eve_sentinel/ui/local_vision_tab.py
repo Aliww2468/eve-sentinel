@@ -165,6 +165,11 @@ class LocalVisionTab(QWidget):
     def get_zones(self) -> list[LocalWatchZone]:
         return [LocalWatchZone.from_dict(z.to_dict()) for z in self._zones]
 
+    def set_zones(self, zones: list[LocalWatchZone]) -> None:
+        """Replace displayed zones from an external config update (e.g., onboarding wizard)."""
+        self._zones = [LocalWatchZone.from_dict(z.to_dict()) for z in zones]
+        self._refresh_zone_list(select_idx=0 if self._zones else -1)
+
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
