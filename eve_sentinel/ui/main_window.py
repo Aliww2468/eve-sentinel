@@ -52,17 +52,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__
+from .. import RUNTIME_COMPAT, __version__
 from ..config import AppConfig, AudioConfig, get_config_path
 from ..core.controller import SentinelController
 from ..core.updater import (
     AnnouncementFeed,
     ReleaseInfo,
     UpdateCheckResult,
+    apply_patch_archive,
     check_latest_release,
     fetch_announcement_feed,
     launch_installer_and_upgrade,
     load_cached_announcement_feed,
+    relaunch_current_app,
 )
 from ..models import (
     AlertEvent,
@@ -834,8 +836,8 @@ class MainWindow(QMainWindow):
         self.btn_check_update_now.clicked.connect(lambda: self._start_update_check(manual=True))
         btn_open_ann = QPushButton("📢 更新公告栏")
         btn_open_ann.clicked.connect(self._open_announcement_dialog)
-        btn_local_upd = QPushButton("📂 本地安装包升级")
-        btn_local_upd.setToolTip("选择本地收到的 EVE-Sentinel-Setup-*.exe 直接静默覆盖升级")
+        btn_local_upd = QPushButton("📂 本地安装包/补丁")
+        btn_local_upd.setToolTip("支持选择群里收到的增量补丁 (.zip，仅~200KB) 或全量安装包 (.exe) 一键升级")
         btn_local_upd.clicked.connect(self._upgrade_from_local_file)
         repo_row.addWidget(self.edit_update_repo, 1)
         repo_row.addWidget(self.btn_check_update_now)
@@ -1334,12 +1336,24 @@ class MainWindow(QMainWindow):
 
     def _upgrade_from_local_file(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
-            self, "选择本地 EVE-Sentinel 安装包", "", "安装程序 (*.exe)"
+            self,
+            "选择本地增量补丁 (.zip) 或安装包 (.exe)",
+            "",
+            "更新包 (*.exe *.zip);;增量补丁包 (*.zip);;安装程序 (*.exe)",
         )
         if not chosen:
             return
+        p = Path(chosen)
+        if p.suffix.lower() == ".zip":
+            res = apply_patch_archive(p, expected_runtime_compat=RUNTIME_COMPAT)
+            if not res.ok:
+                QMessageBox.warning(self, "应用增量补丁失败", res.message)
+                return
+            relaunch_current_app()
+            self._quit_app()
+            return
         try:
-            launch_installer_and_upgrade(Path(chosen), silent=True)
+            launch_installer_and_upgrade(p, silent=True)
         except Exception as exc:
             QMessageBox.warning(self, "启动安装程序失败", f"无法启动安装包：\n{exc}")
             return

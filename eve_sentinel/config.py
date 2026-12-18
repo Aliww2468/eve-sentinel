@@ -390,6 +390,11 @@ def get_mod_configs_dir() -> Path:
     return get_user_data_dir() / "mod_configs"
 
 
+def get_app_patch_dir() -> Path:
+    """Return writable hot-patch overlay directory (`%APPDATA%\\EVE-Sentinel\\app_patch`)."""
+    return get_user_data_dir() / "app_patch"
+
+
 def load_config(path: Path | None = None) -> AppConfig:
     cfg_path = path or get_config_path()
     if not cfg_path.exists():

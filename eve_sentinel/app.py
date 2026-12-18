@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from typing import Callable, Optional
 
 from PySide6.QtCore import Qt
@@ -105,6 +106,8 @@ def _start_instance_server(
 
 
 def main() -> int:
+    if "--relaunch-delay" in sys.argv:
+        time.sleep(0.85)
     _set_windows_app_id()
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough

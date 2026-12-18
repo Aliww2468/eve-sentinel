@@ -22,12 +22,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.updater import ReleaseInfo, download_release_asset, launch_installer_and_upgrade
+from .. import RUNTIME_COMPAT
+from ..core.updater import (
+    ReleaseInfo,
+    apply_patch_archive,
+    download_release_asset,
+    launch_installer_and_upgrade,
+    relaunch_current_app,
+)
 
 
-def _format_mb(n_bytes: int) -> str:
+def _format_size(n_bytes: int) -> str:
     if n_bytes <= 0:
         return "未知大小"
+    if n_bytes < 1024 * 1024:
+        return f"{max(1, round(n_bytes / 1024))} KB"
     return f"{n_bytes / (1024 * 1024):.1f} MB"
 
 
@@ -53,6 +62,7 @@ class UpdateDialog(QDialog):
         self._on_request_app_quit = on_request_app_quit
         self._cancel_event = threading.Event()
         self._downloading = False
+        self._active_is_patch = False
 
         self.setWindowTitle(f"发现新版本 v{release.version} · EVE-Sentinel")
         self.resize(560, 420)
@@ -78,12 +88,16 @@ class UpdateDialog(QDialog):
         meta_parts = []
         if self._release.published_at:
             meta_parts.append(f"发布时间：{self._release.published_at[:10]}")
+        if self._release.patch_name:
+            meta_parts.append(
+                f"⚡ 增量补丁：{self._release.patch_name}（{_format_size(self._release.patch_size)}）"
+            )
         if self._release.installer_name:
             meta_parts.append(
-                f"安装包：{self._release.installer_name}（{_format_mb(self._release.installer_size)}）"
+                f"全量安装包：{self._release.installer_name}（{_format_size(self._release.installer_size)}）"
             )
-        else:
-            meta_parts.append("该版本未附带 EXE 安装包，请前往 GitHub 页面手动下载")
+        elif not self._release.patch_name:
+            meta_parts.append("该版本未附带更新文件，请前往 GitHub 页面手动下载")
         lbl_meta = QLabel("  ·  ".join(meta_parts))
         lbl_meta.setStyleSheet("color: #94a3b8; font-size: 12px;")
         lbl_meta.setWordWrap(True)
@@ -98,11 +112,16 @@ class UpdateDialog(QDialog):
         self.notes_box.setPlainText(self._release.body or "（此版本未填写详细更新说明）")
         layout.addWidget(self.notes_box, 1)
 
+        self.chk_use_patch = QCheckBox(
+            f"⚡ 使用增量极速更新（仅 {_format_size(self._release.patch_size)}，秒级完成；不勾选则下载全量安装包）"
+        )
+        self.chk_use_patch.setVisible(bool(self._release.patch_url))
+        self.chk_use_patch.setChecked(bool(self._release.patch_url))
+        self.chk_use_patch.toggled.connect(self._sync_mode_ui)
+        layout.addWidget(self.chk_use_patch)
+
         self.chk_silent = QCheckBox("静默覆盖安装并自动重启（保持你已选择的安装目录与个人配置）")
         self.chk_silent.setChecked(True)
-        self.chk_silent.setVisible(
-            bool(self._release.installer_url and self._release.installer_name.lower().endswith(".exe"))
-        )
         layout.addWidget(self.chk_silent)
 
         self.progress = QProgressBar()
@@ -123,14 +142,14 @@ class UpdateDialog(QDialog):
         self.btn_open_web.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(self._release.html_url))
         )
-        self.btn_local_pkg = QPushButton("📂 本地安装包")
-        self.btn_local_pkg.setToolTip("若已从群里收到 EVE-Sentinel-Setup-*.exe，可直接选择一键覆盖升级")
+        self.btn_local_pkg = QPushButton("📂 本地安装包/补丁")
+        self.btn_local_pkg.setToolTip("支持选择群里收到的增量补丁 (.zip) 或全量安装包 (.exe)")
         self.btn_local_pkg.clicked.connect(self._upgrade_from_local_installer)
         self.btn_later = QPushButton("稍后提醒")
         self.btn_later.clicked.connect(self._on_cancel_or_close)
-        self.btn_update = QPushButton("立即下载并更新")
+        self.btn_update = QPushButton("⚡ 增量极速更新" if self._release.patch_url else "立即下载并更新")
         self.btn_update.setProperty("accent", "primary")
-        self.btn_update.setEnabled(bool(self._release.installer_url))
+        self.btn_update.setEnabled(bool(self._release.patch_url or self._release.installer_url))
         self.btn_update.clicked.connect(self._start_download)
 
         btn_row.addWidget(self.btn_skip)
@@ -140,6 +159,22 @@ class UpdateDialog(QDialog):
         btn_row.addWidget(self.btn_later)
         btn_row.addWidget(self.btn_update)
         layout.addLayout(btn_row)
+        self._sync_mode_ui()
+
+    def _use_patch_mode(self) -> bool:
+        return bool(
+            self._release.patch_url
+            and (self.chk_use_patch.isChecked() or not self._release.installer_url)
+        )
+
+    def _sync_mode_ui(self) -> None:
+        use_patch = self._use_patch_mode()
+        self.chk_silent.setVisible(
+            not use_patch
+            and bool(self._release.installer_url and self._release.installer_name.lower().endswith(".exe"))
+        )
+        if not self._downloading:
+            self.btn_update.setText("⚡ 增量极速更新" if use_patch else "立即下载并更新")
 
     def _skip_this_version(self) -> None:
         if self._on_skip_version:
@@ -154,22 +189,31 @@ class UpdateDialog(QDialog):
         self.reject()
 
     def _start_download(self) -> None:
-        if not self._release.installer_url or self._downloading:
+        use_patch = self._use_patch_mode()
+        url = self._release.patch_url if use_patch else self._release.installer_url
+        if not url or self._downloading:
             return
+        self._active_is_patch = use_patch
         self._downloading = True
         self._cancel_event.clear()
         self.btn_update.setEnabled(False)
         self.btn_skip.setEnabled(False)
+        self.chk_use_patch.setEnabled(False)
         self.btn_later.setText("取消下载")
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.lbl_status.setVisible(True)
         self.lbl_status.setStyleSheet("color: #38bdf8;")
-        self.lbl_status.setText("正在连接 GitHub 下载新版本安装包（支持断点续传）...")
+        self.lbl_status.setText(
+            "正在下载增量补丁包..." if use_patch else "正在连接 GitHub 下载新版本安装包（支持断点续传）..."
+        )
 
-        url = self._release.installer_url
-        fname = self._release.installer_name or f"EVE-Sentinel-Setup-v{self._release.version}.exe"
-        expected_sz = self._release.installer_size
+        fname = (
+            (self._release.patch_name or f"EVE-Sentinel-Patch-v{self._release.version}.zip")
+            if use_patch
+            else (self._release.installer_name or f"EVE-Sentinel-Setup-v{self._release.version}.exe")
+        )
+        expected_sz = self._release.patch_size if use_patch else self._release.installer_size
 
         def _worker() -> None:
             try:
@@ -195,11 +239,39 @@ class UpdateDialog(QDialog):
         if self._downloading:
             return
         chosen, _ = QFileDialog.getOpenFileName(
-            self, "选择本地 EVE-Sentinel 安装包", "", "安装程序 (*.exe)"
+            self,
+            "选择本地增量补丁 (.zip) 或安装包 (.exe)",
+            "",
+            "更新包 (*.exe *.zip);;增量补丁包 (*.zip);;安装程序 (*.exe)",
         )
         if not chosen:
             return
-        self._launch_and_close(Path(chosen))
+        p = Path(chosen)
+        if p.suffix.lower() == ".zip":
+            self._apply_patch_and_restart(p)
+        else:
+            self._launch_and_close(p)
+
+    def _apply_patch_and_restart(self, patch_zip: Path) -> None:
+        res = apply_patch_archive(patch_zip, expected_runtime_compat=RUNTIME_COMPAT)
+        if res.needs_full_installer and self._release.installer_url:
+            self.lbl_status.setVisible(True)
+            self.lbl_status.setStyleSheet("color: #fbbf24;")
+            self.lbl_status.setText(f"{res.message}，正在自动切换下载全量安装包...")
+            self.chk_use_patch.setChecked(False)
+            self.chk_use_patch.setEnabled(False)
+            self._start_download()
+            return
+        if not res.ok:
+            QMessageBox.warning(self, "应用增量补丁失败", res.message)
+            return
+        self.lbl_status.setVisible(True)
+        self.lbl_status.setStyleSheet("color: #4ade80;")
+        self.lbl_status.setText("增量补丁部署完成，正在无缝重启...")
+        relaunch_current_app()
+        self.accept()
+        if self._on_request_app_quit:
+            self._on_request_app_quit()
 
     def _launch_and_close(self, installer_path: Path) -> None:
         try:
@@ -221,14 +293,17 @@ class UpdateDialog(QDialog):
             self.progress.setRange(0, 100)
             self.progress.setValue(pct)
             self.lbl_status.setText(
-                f"正在下载：{_format_mb(downloaded)} / {_format_mb(total)} ({pct}%)"
+                f"正在下载：{_format_size(downloaded)} / {_format_size(total)} ({pct}%)"
             )
         else:
             self.progress.setRange(0, 0)
-            self.lbl_status.setText(f"正在下载：{_format_mb(downloaded)} ...")
+            self.lbl_status.setText(f"正在下载：{_format_size(downloaded)} ...")
 
     def _on_download_done_ui(self, ok: bool, payload: str) -> None:
+        was_patch = self._active_is_patch
         self._downloading = False
+        self._active_is_patch = False
+        self.chk_use_patch.setEnabled(True)
         if not ok:
             self.btn_update.setEnabled(True)
             self.btn_update.setText("重试（断点续传）")
@@ -239,9 +314,13 @@ class UpdateDialog(QDialog):
             self.lbl_status.setText(f"下载中断（已保留已下进度，可直接点重试续传）：{payload}")
             return
 
-        installer_path = Path(payload)
+        pkg_path = Path(payload)
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
         self.lbl_status.setStyleSheet("color: #4ade80;")
-        self.lbl_status.setText("下载完成，正在启动安装程序更新...")
-        self._launch_and_close(installer_path)
+        if was_patch or pkg_path.suffix.lower() == ".zip":
+            self.lbl_status.setText("增量补丁下载完成，正在校验 SHA-256 并部署...")
+            self._apply_patch_and_restart(pkg_path)
+        else:
+            self.lbl_status.setText("下载完成，正在启动安装程序更新...")
+            self._launch_and_close(pkg_path)

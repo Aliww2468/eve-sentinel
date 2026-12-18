@@ -9,15 +9,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import Callable, Optional
+import zipfile
 
 import httpx
 
-from ..config import get_bundle_dir, get_user_data_dir
+from ..config import get_app_patch_dir, get_bundle_dir, get_user_data_dir
 from ..notifiers.providers import _build_http_client
 
 VERSION_NUM_RE = re.compile(r"\d+")
@@ -34,6 +37,9 @@ class ReleaseInfo:
     installer_url: Optional[str] = None
     installer_name: str = ""
     installer_size: int = 0
+    patch_url: Optional[str] = None
+    patch_name: str = ""
+    patch_size: int = 0
 
 
 @dataclass(frozen=True)
@@ -84,6 +90,8 @@ def _select_windows_asset(assets: list[dict]) -> tuple[Optional[str], str, int]:
             prio = 0
         elif lower.endswith(".exe"):
             prio = 1
+        elif lower.endswith(".zip") and "patch" in lower:
+            continue
         elif lower.endswith(".zip") and ("win" in lower or "windows" in lower or "portable" in lower):
             prio = 2
         elif lower.endswith(".zip"):
@@ -96,6 +104,20 @@ def _select_windows_asset(assets: list[dict]) -> tuple[Optional[str], str, int]:
     candidates.sort(key=lambda x: x[0])
     _, url, name, size = candidates[0]
     return url, name, size
+
+
+def _select_patch_asset(assets: list[dict]) -> tuple[Optional[str], str, int]:
+    """Pick the incremental hot-patch archive (`*Patch*.zip`) from a GitHub Release."""
+    for item in assets or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("browser_download_url") or "").strip()
+        size = int(item.get("size") or 0)
+        lower = name.lower()
+        if name and url and lower.endswith(".zip") and "patch" in lower:
+            return url, name, size
+    return None, "", 0
 
 
 def _http_get_json_with_fallback(url: str, timeout: float = 12.0) -> httpx.Response:
@@ -176,7 +198,9 @@ def check_latest_release(
             message="Release 缺少有效的版本号标签",
         )
 
-    inst_url, inst_name, inst_size = _select_windows_asset(data.get("assets") or [])
+    assets = data.get("assets") or []
+    inst_url, inst_name, inst_size = _select_windows_asset(assets)
+    patch_url, patch_name, patch_size = _select_patch_asset(assets)
     release = ReleaseInfo(
         version=latest_ver,
         tag_name=tag_name,
@@ -187,6 +211,9 @@ def check_latest_release(
         installer_url=inst_url,
         installer_name=inst_name,
         installer_size=inst_size,
+        patch_url=patch_url,
+        patch_name=patch_name,
+        patch_size=patch_size,
     )
     newer = is_newer_version(latest_ver, current_version)
     msg = (
@@ -378,7 +405,9 @@ def _parse_release_item(data: dict, clean_repo: str) -> Optional[ReleaseInfo]:
     ver = normalize_version(tag_name)
     if not ver:
         return None
-    inst_url, inst_name, inst_size = _select_windows_asset(data.get("assets") or [])
+    assets = data.get("assets") or []
+    inst_url, inst_name, inst_size = _select_windows_asset(assets)
+    patch_url, patch_name, patch_size = _select_patch_asset(assets)
     return ReleaseInfo(
         version=ver,
         tag_name=tag_name,
@@ -389,6 +418,9 @@ def _parse_release_item(data: dict, clean_repo: str) -> Optional[ReleaseInfo]:
         installer_url=inst_url,
         installer_name=inst_name,
         installer_size=inst_size,
+        patch_url=patch_url,
+        patch_name=patch_name,
+        patch_size=patch_size,
     )
 
 
@@ -399,12 +431,15 @@ def _compute_feed_fingerprint(releases: list[ReleaseInfo], pinned_markdown: str)
 
 
 def _read_local_fallback_announcements() -> str:
-    cand = get_bundle_dir() / "ANNOUNCEMENTS.md"
-    if cand.exists():
-        try:
-            return cand.read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
+    for cand in (
+        get_app_patch_dir() / "ANNOUNCEMENTS.md",
+        get_bundle_dir() / "ANNOUNCEMENTS.md",
+    ):
+        if cand.exists():
+            try:
+                return cand.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
     return ""
 
 
@@ -549,3 +584,137 @@ def fetch_announcement_feed(
     )
     save_cached_announcement_feed(feed, cache_path=cache_path)
     return feed
+
+
+
+@dataclass(frozen=True)
+class PatchApplyResult:
+    ok: bool
+    version: str = ""
+    needs_full_installer: bool = False
+    message: str = ""
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_patch_archive(
+    project_root: Path, output_zip: Path, version: str, runtime_compat: str
+) -> Path:
+    """Build a ~200 KB incremental hot-patch archive containing Python app code, built-in Mods & notices."""
+    root = Path(project_root)
+    files: list[Path] = [
+        p for p in sorted((root / "eve_sentinel").rglob("*.py")) if "__pycache__" not in p.parts
+    ]
+    for mod_sub in (root / "mods" / "combat_guard").rglob("*"):
+        if mod_sub.is_file() and "__pycache__" not in mod_sub.parts:
+            files.append(mod_sub)
+    for extra in (root / "mods" / "keyword_watch.py", root / "ANNOUNCEMENTS.md"):
+        if extra.is_file():
+            files.append(extra)
+
+    manifest_files: dict[str, str] = {}
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(output_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for src in files:
+            rel = src.relative_to(root).as_posix()
+            manifest_files[rel] = _sha256_file(src)
+            zf.write(src, rel)
+        meta = {
+            "version": normalize_version(version),
+            "runtime_compat": runtime_compat,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "files": manifest_files,
+        }
+        zf.writestr("patch_meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+    return output_zip
+
+
+def apply_patch_archive(
+    zip_path: Path,
+    expected_runtime_compat: str,
+    patch_dir: Optional[Path] = None,
+) -> PatchApplyResult:
+    """Verify SHA-256 & runtime compatibility, then atomically swap incremental patch into `app_patch`."""
+    zp = Path(zip_path)
+    if not zp.exists() or not zipfile.is_zipfile(zp):
+        return PatchApplyResult(ok=False, message="补丁包文件无效或已损坏")
+
+    target_dir = Path(patch_dir) if patch_dir is not None else get_app_patch_dir()
+    staging = target_dir.with_name(target_dir.name + ".staging")
+    old_dir = target_dir.with_name(target_dir.name + ".old")
+    shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(old_dir, ignore_errors=True)
+
+    try:
+        with zipfile.ZipFile(zp, "r") as zf:
+            if "patch_meta.json" not in zf.namelist():
+                return PatchApplyResult(ok=False, message="压缩包缺少 patch_meta.json（非增量补丁包）")
+            meta = json.loads(zf.read("patch_meta.json").decode("utf-8"))
+            ver = str(meta.get("version") or "").strip()
+            compat = str(meta.get("runtime_compat") or "").strip()
+            expected_files = meta.get("files") or {}
+            if not ver or not isinstance(expected_files, dict) or not expected_files:
+                return PatchApplyResult(ok=False, version=ver, message="patch_meta.json 清单无效")
+            if expected_runtime_compat and compat != expected_runtime_compat:
+                return PatchApplyResult(
+                    ok=False,
+                    version=ver,
+                    needs_full_installer=True,
+                    message=f"v{ver} 更新了底层运行库（{compat} ≠ {expected_runtime_compat}），需下载全量安装包",
+                )
+
+            staging.mkdir(parents=True, exist_ok=True)
+            resolved_staging = staging.resolve()
+            for info in zf.infolist():
+                if info.filename.startswith("__MACOSX/"):
+                    continue
+                dest = (staging / info.filename).resolve()
+                if not str(dest).startswith(str(resolved_staging)):
+                    raise RuntimeError(f"检测到非法路径：{info.filename}")
+                if info.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, dest.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+
+        for rel, want_sha in expected_files.items():
+            f = staging / rel
+            if not f.is_file() or _sha256_file(f) != str(want_sha):
+                raise RuntimeError(f"文件 SHA-256 校验失败：{rel}")
+
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        if target_dir.exists():
+            target_dir.replace(old_dir)
+        staging.replace(target_dir)
+        shutil.rmtree(old_dir, ignore_errors=True)
+        return PatchApplyResult(ok=True, version=ver, message=f"增量补丁 v{ver} 校验并部署完成")
+    except Exception as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not target_dir.exists() and old_dir.exists():
+            try:
+                old_dir.replace(target_dir)
+            except OSError:
+                pass
+        return PatchApplyResult(ok=False, message=f"应用增量补丁失败：{exc}")
+
+
+def relaunch_current_app() -> None:
+    """Spawn a delayed new instance (`--relaunch-delay`) so the app cleanly restarts after exit."""
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--relaunch-delay"]
+    else:
+        cmd = [sys.executable, str(get_bundle_dir() / "run.py"), "--relaunch-delay"]
+    subprocess.Popen(cmd, creationflags=creationflags, close_fds=True)

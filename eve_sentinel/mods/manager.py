@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 import uuid
 import zipfile
 
-from ..config import get_bundle_dir, get_mod_configs_dir, get_mods_dir
+from ..config import get_app_patch_dir, get_bundle_dir, get_mod_configs_dir, get_mods_dir
 from ..core.chatlog import ChatMessage
 from ..core.gamelog import GamelogEntry
 from ..models import AlertEvent, CharacterLocation, LocalVisionSnapshot, LocalWatchZone
@@ -117,11 +117,14 @@ class ModManager:
     def _ensure_dirs_and_seed_examples(self) -> None:
         self.mods_dir.mkdir(parents=True, exist_ok=True)
         self.configs_dir.mkdir(parents=True, exist_ok=True)
-        # In frozen EXE builds, copy bundled example mods into writable `%APPDATA%\EVE-Sentinel\mods` if absent
+        # Prefer patched example mods if an incremental patch is active, else bundled mods
+        patch_mods = get_app_patch_dir() / "mods"
         bundle_mods = get_bundle_dir() / "mods"
-        if bundle_mods.exists() and bundle_mods.resolve() != self.mods_dir.resolve():
+        for src_mods in (patch_mods, bundle_mods):
+            if not src_mods.exists() or src_mods.resolve() == self.mods_dir.resolve():
+                continue
             try:
-                for item in bundle_mods.iterdir():
+                for item in src_mods.iterdir():
                     if item.name.startswith(".") or item.name == "__pycache__":
                         continue
                     dest = self.mods_dir / item.name

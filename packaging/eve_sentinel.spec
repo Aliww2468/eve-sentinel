@@ -14,6 +14,9 @@ datas = [
     (str(PROJECT_ROOT / "mods" / "combat_guard"), "mods/combat_guard"),
     (str(PROJECT_ROOT / "mods" / "keyword_watch.py"), "mods"),
 ]
+_bundled_meta = PROJECT_ROOT / "build" / "bundled_meta.json"
+if _bundled_meta.exists():
+    datas.append((str(_bundled_meta), "."))
 datas += collect_data_files("rapidocr_onnxruntime")
 
 hiddenimports = [
