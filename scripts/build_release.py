@@ -60,7 +60,10 @@ def smoke_verify_exe(exe_path: Path) -> None:
         sounds_dir = tmp_appdata / "EVE-Sentinel" / "sounds"
         if not (sounds_dir / "critical.wav").exists():
             raise RuntimeError("编译后的 EXE 未能在 AppData 初始化声音资源")
-        print("[build] EXE smoke test PASSED (no crash.log, AppData sounds initialized).")
+        mods_dir = tmp_appdata / "EVE-Sentinel" / "mods"
+        if not (mods_dir / "combat_guard" / "mod.json").exists() or not (mods_dir / "keyword_watch.py").exists():
+            raise RuntimeError("编译后的 EXE 未能在 AppData 自动同步内置示例 Mod")
+        print("[build] EXE smoke test PASSED (no crash.log, AppData sounds & example mods initialized).")
     finally:
         if proc.poll() is None:
             proc.terminate()
