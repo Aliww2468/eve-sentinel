@@ -8,8 +8,23 @@ import sys
 import traceback
 
 
+def _resolve_crash_log_path() -> Path:
+    try:
+        from eve_sentinel.config import get_user_data_dir
+
+        return get_user_data_dir() / "crash.log"
+    except Exception:
+        if getattr(sys, "frozen", False):
+            import os
+
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                return Path(appdata) / "EVE-Sentinel" / "crash.log"
+        return Path(__file__).resolve().parent / "data" / "crash.log"
+
+
 def _show_fatal_error(tb_text: str) -> None:
-    log_path = Path(__file__).resolve().parent / "data" / "crash.log"
+    log_path = _resolve_crash_log_path()
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as f:

@@ -356,3 +356,14 @@ def test_chatlog_watcher_dir_mtime_optimization_detects_new_files(tmp_path) -> N
     watcher._poll_tracked_files()
     assert len(received) == 1
     assert "TDP-T3" in received[0].text
+
+
+def test_frozen_user_data_dir_uses_appdata(tmp_path, monkeypatch) -> None:
+    import sys
+    from eve_sentinel.config import get_config_path, get_user_data_dir
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "app" / "EVE-Sentinel.exe"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    assert get_user_data_dir() == tmp_path / "Roaming" / "EVE-Sentinel"
+    assert get_config_path() == tmp_path / "Roaming" / "EVE-Sentinel" / "config.json"

@@ -682,3 +682,102 @@ def test_ntfy_android_provider_position_and_taskbar_icon(tmp_path) -> None:
         win._really_quit = True
         win.close()
         controller.shutdown()
+
+
+def test_github_auto_updater_version_compare_asset_pick_and_dialog(tmp_path, monkeypatch) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    import eve_sentinel.core.updater as upd_mod
+    from eve_sentinel.core.updater import (
+        check_latest_release,
+        download_release_asset,
+        is_newer_version,
+        parse_version_tuple,
+    )
+    from eve_sentinel.ui.update_dialog import UpdateDialog
+
+    assert parse_version_tuple("v1.2.3") == (1, 2, 3)
+    assert is_newer_version("v1.1.0", "1.0.0") is True
+    assert is_newer_version("1.0.0", "1.0.0") is False
+    assert is_newer_version("0.9.9", "1.0.0") is False
+
+    # Mock GitHub /releases/latest response with Setup EXE asset
+    fake_release = {
+        "tag_name": "v1.2.0",
+        "name": "EVE-Sentinel v1.2.0",
+        "body": "- 新增超低功耗模式\n- 优化安卓推送",
+        "html_url": "https://github.com/Aliww2468/eve-sentinel/releases/tag/v1.2.0",
+        "published_at": "2026-12-18T14:00:00Z",
+        "assets": [
+            {
+                "name": "EVE-Sentinel-Portable.zip",
+                "browser_download_url": "https://example.invalid/portable.zip",
+                "size": 100000,
+            },
+            {
+                "name": "EVE-Sentinel-Setup-v1.2.0.exe",
+                "browser_download_url": "https://example.invalid/EVE-Sentinel-Setup-v1.2.0.exe",
+                "size": 52428800,
+            },
+        ],
+    }
+
+    def fake_get_json(url: str, timeout: float = 12.0) -> httpx.Response:
+        return httpx.Response(200, json=fake_release)
+
+    monkeypatch.setattr(upd_mod, "_http_get_json_with_fallback", fake_get_json)
+
+    res = check_latest_release("Aliww2468/eve-sentinel", "1.0.0")
+    assert res.ok is True
+    assert res.has_update is True
+    assert res.release is not None
+    assert res.release.version == "1.2.0"
+    assert res.release.installer_name == "EVE-Sentinel-Setup-v1.2.0.exe"
+
+    # Already on latest version -> has_update=False
+    res_same = check_latest_release("Aliww2468/eve-sentinel", "1.2.0")
+    assert res_same.ok is True
+    assert res_same.has_update is False
+
+    # Download streaming helper writes exact bytes cleanly
+    payload_bytes = b"MZ" + b"0123456789" * 100
+    monkeypatch.setattr(
+        upd_mod,
+        "_build_http_client",
+        lambda timeout=30.0, use_proxy=True: (
+            httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200, content=payload_bytes, headers={"Content-Length": str(len(payload_bytes))}
+                    )
+                )
+            ),
+            False,
+        ),
+    )
+    prog: list[tuple[int, int]] = []
+    out_file = download_release_asset(
+        "https://example.invalid/EVE-Sentinel-Setup-v1.2.0.exe",
+        "test-setup.exe",
+        on_progress=lambda dl, tot: prog.append((dl, tot)),
+    )
+    assert out_file.exists()
+    assert out_file.read_bytes() == payload_bytes
+    assert prog and prog[-1][0] == len(payload_bytes)
+    out_file.unlink(missing_ok=True)
+
+    # UpdateDialog renders cleanly and skip callback fires
+    app = QApplication.instance() or QApplication([])
+    skipped: list[str] = []
+    dlg = UpdateDialog(
+        current_version="1.0.0",
+        release=res.release,
+        on_skip_version=skipped.append,
+    )
+    try:
+        assert "1.2.0" in dlg.windowTitle()
+        assert dlg.btn_update.isEnabled() is True
+        dlg.btn_skip.click()
+        assert skipped == ["1.2.0"]
+    finally:
+        dlg.close()

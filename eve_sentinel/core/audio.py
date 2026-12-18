@@ -10,7 +10,7 @@ import threading
 from typing import Optional
 import wave
 
-from ..config import AudioConfig, get_project_root
+from ..config import AudioConfig, get_user_data_dir
 from ..models import AlertEvent, AlertSeverity
 
 try:
@@ -53,8 +53,8 @@ def _write_tone_wav(path: Path, segments: list[tuple[float, float, float]], samp
 
 
 def ensure_default_sounds(sounds_dir: Optional[Path] = None) -> dict[AlertSeverity, Path]:
-    """Ensure built-in WAV alert tones exist under data/sounds/."""
-    base = sounds_dir or (get_project_root() / "data" / "sounds")
+    """Ensure built-in WAV alert tones exist under user data sounds directory."""
+    base = sounds_dir or (get_user_data_dir() / "sounds")
     mapping = {
         AlertSeverity.CRITICAL: base / "critical.wav",
         AlertSeverity.HIGH: base / "high.wav",

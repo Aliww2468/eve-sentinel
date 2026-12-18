@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import threading
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -53,6 +55,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import AppConfig, AudioConfig, get_config_path
 from ..core.controller import SentinelController
+from ..core.updater import UpdateCheckResult, check_latest_release
 from ..models import (
     AlertEvent,
     AlertSeverity,
@@ -65,6 +68,7 @@ from .local_vision_tab import LocalVisionTab
 from .notifiers_tab import NotifiersTab
 from .starmap_widget import TacticalStarmapWidget
 from .styles import APP_STYLESHEET, THEME_PRESETS, build_stylesheet
+from .update_dialog import UpdateDialog
 
 
 def create_sentinel_icon() -> QIcon:
@@ -119,12 +123,15 @@ class MainWindow(QMainWindow):
     """Primary desktop interface with live dashboard, Local vision, Intel rules, and push center."""
 
     MAX_ALERT_ROWS = 200
+    update_check_done = Signal(object, bool)  # UpdateCheckResult, is_manual
 
     def __init__(self, controller: SentinelController) -> None:
         super().__init__()
         self._controller = controller
         self._really_quit = False
         self._vision_latest: dict[str, LocalVisionSnapshot] = {}
+        self._checking_update = False
+        self._latest_release = None
 
         self.setWindowTitle(f"EVE-Sentinel v{__version__} · 欧服宁静双通道预警终端")
         self.resize(1280, 820)
@@ -151,6 +158,11 @@ class MainWindow(QMainWindow):
         else:
             self._on_running_changed(False)
         self._sync_hud_from_config()
+        self.update_check_done.connect(self._on_update_check_done)
+
+        # Silent startup update check (disabled in offscreen automated test runs)
+        if cfg.auto_check_updates and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            QTimer.singleShot(3000, lambda: self._start_update_check(manual=False))
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -237,6 +249,14 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.tabs, 1)
 
         self.statusBar().showMessage("EVE-Sentinel 已就绪")
+        self.btn_status_update = QPushButton(f"v{__version__} · 检查更新")
+        self.btn_status_update.setFlat(True)
+        self.btn_status_update.setStyleSheet(
+            "color: #7dd3fc; padding: 2px 8px; border: none; font-size: 12px;"
+        )
+        self.btn_status_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_status_update.clicked.connect(lambda: self._start_update_check(manual=True))
+        self.statusBar().addPermanentWidget(self.btn_status_update)
 
     def _build_dashboard_tab(self) -> QWidget:
         page = QWidget()
@@ -756,7 +776,30 @@ class MainWindow(QMainWindow):
         zf.addRow("默认识别参数：", ztune_row)
         layout.addWidget(zone_box)
 
-        # 4. Utility actions
+        # 4. Auto-update (GitHub Releases)
+        upd_box = QGroupBox("软件自动更新（GitHub Releases）")
+        uf = QFormLayout(upd_box)
+
+        self.chk_auto_update = QCheckBox("启动时自动检查 GitHub 新版本并弹窗提示下载更新")
+        self.chk_auto_update.setChecked(cfg.auto_check_updates)
+        uf.addRow("自动检查：", self.chk_auto_update)
+
+        repo_row = QHBoxLayout()
+        self.edit_update_repo = QLineEdit(cfg.update_repo)
+        self.edit_update_repo.setPlaceholderText("owner/repo，例如 Aliww2468/eve-sentinel")
+        self.btn_check_update_now = QPushButton("立即检查更新")
+        self.btn_check_update_now.clicked.connect(lambda: self._start_update_check(manual=True))
+        repo_row.addWidget(self.edit_update_repo, 1)
+        repo_row.addWidget(self.btn_check_update_now)
+        uf.addRow("更新源仓库：", repo_row)
+
+        self.lbl_update_status = QLabel(f"当前版本：v{__version__}（配置目录：{get_config_path().parent}）")
+        self.lbl_update_status.setStyleSheet("color: #94a3b8;")
+        self.lbl_update_status.setWordWrap(True)
+        uf.addRow("版本状态：", self.lbl_update_status)
+        layout.addWidget(upd_box)
+
+        # 5. Utility actions
         act_row = QHBoxLayout()
         btn_reset_def = QPushButton("恢复本页默认推荐值")
         btn_reset_def.clicked.connect(self._reset_general_defaults)
@@ -897,6 +940,9 @@ class MainWindow(QMainWindow):
             auto_start_monitoring=self.chk_auto_start.isChecked(),
             default_guard_mode=self.chk_def_guard.isChecked(),
             show_tray_toast=self.chk_tray_toast.isChecked(),
+            auto_check_updates=self.chk_auto_update.isChecked(),
+            update_repo=self.edit_update_repo.text().strip() or "Aliww2468/eve-sentinel",
+            skipped_update_version=self._controller.config.skipped_update_version,
             default_map_mode=str(self.combo_def_map_mode.currentData() or "smt"),
             system_name_lang=str(self.combo_name_lang.currentData() or "zh"),
             default_map_zoom=round(self.spin_def_zoom.value(), 2),
@@ -1043,6 +1089,8 @@ class MainWindow(QMainWindow):
         self.chk_auto_start.setChecked(defaults.auto_start_monitoring)
         self.chk_def_guard.setChecked(defaults.default_guard_mode)
         self.chk_tray_toast.setChecked(defaults.show_tray_toast)
+        self.chk_auto_update.setChecked(defaults.auto_check_updates)
+        self.edit_update_repo.setText(defaults.update_repo)
         self.combo_def_map_mode.setCurrentIndex(1 if defaults.default_map_mode == "local" else 0)
         self.combo_name_lang.setCurrentIndex(1 if defaults.system_name_lang == "en" else 0)
         r_idx = self.combo_def_region.findData(defaults.default_region_id)
@@ -1066,6 +1114,66 @@ class MainWindow(QMainWindow):
         cfg_dir = get_config_path().parent
         cfg_dir.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(cfg_dir)))
+
+    def _start_update_check(self, manual: bool = False) -> None:
+        if self._checking_update:
+            return
+        self._checking_update = True
+        repo = (
+            self.edit_update_repo.text().strip()
+            if hasattr(self, "edit_update_repo")
+            else self._controller.config.update_repo
+        ) or "Aliww2468/eve-sentinel"
+        if manual:
+            self.lbl_update_status.setStyleSheet("color: #38bdf8;")
+            self.lbl_update_status.setText("正在检查 GitHub 新版本...")
+            self.statusBar().showMessage("正在检查 GitHub 新版本...")
+
+        def _worker() -> None:
+            res = check_latest_release(repo=repo, current_version=__version__)
+            self.update_check_done.emit(res, manual)
+
+        threading.Thread(target=_worker, name="EVE-UpdateCheck", daemon=True).start()
+
+    def _on_update_check_done(self, result: UpdateCheckResult, manual: bool) -> None:
+        self._checking_update = False
+        if not result.ok:
+            if manual:
+                self.lbl_update_status.setStyleSheet("color: #f87171;")
+                self.lbl_update_status.setText(result.message)
+                QMessageBox.warning(self, "检查更新失败", result.message)
+            return
+
+        if result.has_update and result.release is not None:
+            rel = result.release
+            self._latest_release = rel
+            self.btn_status_update.setText(f"✦ 发现新版本 v{rel.version}（点击更新）")
+            self.btn_status_update.setStyleSheet(
+                "color: #4ade80; font-weight: 700; padding: 2px 8px; border: none; font-size: 12px;"
+            )
+            self.lbl_update_status.setStyleSheet("color: #4ade80; font-weight: 600;")
+            self.lbl_update_status.setText(result.message)
+            skipped = self._controller.config.skipped_update_version
+            if manual or (skipped != rel.version):
+                dlg = UpdateDialog(
+                    current_version=__version__,
+                    release=rel,
+                    on_skip_version=self._skip_update_version,
+                    on_request_app_quit=self._quit_app,
+                    parent=self,
+                )
+                dlg.exec()
+        else:
+            self.lbl_update_status.setStyleSheet("color: #4ade80;")
+            self.lbl_update_status.setText(result.message)
+            if manual:
+                QMessageBox.information(self, "检查更新", result.message)
+
+    def _skip_update_version(self, ver: str) -> None:
+        cfg = self._collect_full_config()
+        cfg.skipped_update_version = ver
+        self._controller.apply_config(cfg, save=True)
+        self.statusBar().showMessage(f"已跳过 v{ver} 的自动更新提醒")
 
     def _sync_hud_from_config(self) -> None:
         cfg = self._controller.config

@@ -25,8 +25,21 @@ def _set_windows_app_id() -> None:
         pass
 
 
+def _acquire_app_mutex():
+    """Register named Win32 mutex so Inno Setup CloseApplications/RestartApplications detects us."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        return ctypes.windll.kernel32.CreateMutexW(None, False, "EVESentinelSingleInstance")
+    except Exception:
+        return None
+
+
 def main() -> int:
     _set_windows_app_id()
+    _mutex_handle = _acquire_app_mutex()
     app = QApplication(sys.argv)
     app.setApplicationName("EVE-Sentinel")
     app.setWindowIcon(create_sentinel_icon())

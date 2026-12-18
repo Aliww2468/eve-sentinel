@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import os
 from pathlib import Path
+import sys
 from typing import Any
 
 from .models import LocalWatchZone
@@ -147,6 +149,9 @@ class AppConfig:
     auto_start_monitoring: bool = True
     default_guard_mode: bool = False
     show_tray_toast: bool = True
+    auto_check_updates: bool = True
+    update_repo: str = "Aliww2468/eve-sentinel"
+    skipped_update_version: str = ""
     default_map_mode: str = "smt"          # "smt" or "local"
     system_name_lang: str = "zh"           # "zh" (Chinese priority, default) or "en" (English)
     default_map_zoom: float = 1.85         # 1.0 .. 3.0
@@ -187,6 +192,9 @@ class AppConfig:
             "auto_start_monitoring": self.auto_start_monitoring,
             "default_guard_mode": self.default_guard_mode,
             "show_tray_toast": self.show_tray_toast,
+            "auto_check_updates": self.auto_check_updates,
+            "update_repo": self.update_repo,
+            "skipped_update_version": self.skipped_update_version,
             "default_map_mode": self.default_map_mode,
             "system_name_lang": self.system_name_lang,
             "default_map_zoom": self.default_map_zoom,
@@ -246,6 +254,10 @@ class AppConfig:
             auto_start_monitoring=bool(data.get("auto_start_monitoring", True)),
             default_guard_mode=bool(data.get("default_guard_mode", False)),
             show_tray_toast=bool(data.get("show_tray_toast", True)),
+            auto_check_updates=bool(data.get("auto_check_updates", True)),
+            update_repo=str(data.get("update_repo") or "Aliww2468/eve-sentinel").strip()
+            or "Aliww2468/eve-sentinel",
+            skipped_update_version=str(data.get("skipped_update_version") or "").strip(),
             default_map_mode="local"
             if str(data.get("default_map_mode") or "").lower() == "local"
             else "smt",
@@ -296,12 +308,39 @@ class AppConfig:
         )
 
 
-def get_project_root() -> Path:
+def get_bundle_dir() -> Path:
+    """Return directory containing read-only bundled assets (`data/starmap.json`, etc.)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand = Path(meipass)
+            if (cand / "data").exists():
+                return cand
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 
+def get_project_root() -> Path:
+    return get_bundle_dir()
+
+
+def get_user_data_dir() -> Path:
+    """Return writable user data directory (`data/` in source mode, `%APPDATA%\\EVE-Sentinel` when installed)."""
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parent.parent / "data"
+
+    exe_dir = Path(sys.executable).resolve().parent
+    if (exe_dir / "portable.flag").exists():
+        return exe_dir / "data"
+
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "EVE-Sentinel"
+    return Path.home() / ".eve-sentinel"
+
+
 def get_config_path() -> Path:
-    return get_project_root() / "data" / "config.json"
+    return get_user_data_dir() / "config.json"
 
 
 def load_config(path: Path | None = None) -> AppConfig:
