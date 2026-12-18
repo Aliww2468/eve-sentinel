@@ -1,0 +1,1428 @@
+"""Main PySide6 window for EVE-Sentinel."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QCompleter,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QSystemTrayIcon,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import __version__
+from ..config import AppConfig, AudioConfig, get_config_path
+from ..core.controller import SentinelController
+from ..models import (
+    AlertEvent,
+    AlertSeverity,
+    AlertSource,
+    CharacterLocation,
+    LocalVisionSnapshot,
+)
+from ..notifiers.providers import NotifyResult
+from .local_vision_tab import LocalVisionTab
+from .notifiers_tab import NotifiersTab
+from .starmap_widget import TacticalStarmapWidget
+from .styles import APP_STYLESHEET, THEME_PRESETS, build_stylesheet
+
+
+def create_sentinel_icon() -> QIcon:
+    """Draw a crisp multi-resolution tactical radar icon (16..256px) for Windows taskbar & tray."""
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        pix = QPixmap(sz, sz)
+        pix.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = float(sz)
+        c = QPointF(s / 2.0, s / 2.0)
+
+        # Deep space circular emblem with subtle radial glow
+        grad = QRadialGradient(c, s * 0.48)
+        grad.setColorAt(0.0, QColor("#12263f"))
+        grad.setColorAt(0.75, QColor("#091322"))
+        grad.setColorAt(1.0, QColor("#050a12"))
+        p.setBrush(QBrush(grad))
+        p.setPen(QPen(QColor("#38bdf8"), max(1.2, s * 0.055)))
+        m = max(1.0, s * 0.06)
+        p.drawEllipse(QRectF(m, m, s - 2 * m, s - 2 * m))
+
+        # Inner tactical radar ring & crosshair
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(56, 189, 248, 175), max(1.0, s * 0.032)))
+        m2 = s * 0.25
+        p.drawEllipse(QRectF(m2, m2, s - 2 * m2, s - 2 * m2))
+        if sz >= 24:
+            p.setPen(QPen(QColor(56, 189, 248, 95), max(1.0, s * 0.022)))
+            p.drawLine(QPointF(c.x(), m * 2.0), QPointF(c.x(), s - m * 2.0))
+            p.drawLine(QPointF(m * 2.0, c.y()), QPointF(s - m * 2.0, c.y()))
+
+        # Crimson alert core + cyan scan blip
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(244, 63, 94, 90))
+        p.drawEllipse(c, s * 0.16, s * 0.16)
+        p.setBrush(QColor("#f43f5e"))
+        p.drawEllipse(c, s * 0.10, s * 0.10)
+        if sz >= 24:
+            p.setBrush(QColor("#38bdf8"))
+            p.drawEllipse(QPointF(s * 0.69, s * 0.31), s * 0.055, s * 0.055)
+        p.end()
+        icon.addPixmap(pix)
+    return icon
+
+
+_create_sentinel_icon = create_sentinel_icon
+
+
+class MainWindow(QMainWindow):
+    """Primary desktop interface with live dashboard, Local vision, Intel rules, and push center."""
+
+    MAX_ALERT_ROWS = 200
+
+    def __init__(self, controller: SentinelController) -> None:
+        super().__init__()
+        self._controller = controller
+        self._really_quit = False
+        self._vision_latest: dict[str, LocalVisionSnapshot] = {}
+
+        self.setWindowTitle(f"EVE-Sentinel v{__version__} · 欧服宁静双通道预警终端")
+        self.resize(1280, 820)
+        self.setMinimumSize(980, 660)
+        self._icon = create_sentinel_icon()
+        self.setWindowIcon(self._icon)
+        app_inst = QApplication.instance()
+        if app_inst is not None and app_inst.windowIcon().isNull():
+            app_inst.setWindowIcon(self._icon)
+        self.setStyleSheet(APP_STYLESHEET)
+
+        self._build_ui()
+        self._setup_tray()
+        self._connect_signals()
+        self._scan_channels_to_list()
+
+        # Apply startup preferences from config
+        cfg = self._controller.config
+        self._apply_general_prefs_to_runtime(cfg, apply_view_defaults=True)
+        if cfg.default_guard_mode:
+            self._controller.set_guard_mode(True)
+        if cfg.auto_start_monitoring:
+            self._controller.start_monitoring()
+        else:
+            self._on_running_changed(False)
+        self._sync_hud_from_config()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(12, 10, 12, 10)
+        main_layout.setSpacing(10)
+
+        # Top control bar
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(10)
+
+        self.lbl_run_badge = QLabel("● 监控运行中")
+        self.lbl_run_badge.setStyleSheet(
+            "background-color: #14532d; color: #86efac; border: 1px solid #22c55e; "
+            "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
+        )
+        top_bar.addWidget(self.lbl_run_badge)
+
+        self.lbl_starmap_info = QLabel(
+            f"星图库：{self._controller.starmap.system_count} 星系"
+        )
+        self.lbl_starmap_info.setStyleSheet("color: #7dd3fc; font-weight: 600;")
+        top_bar.addWidget(self.lbl_starmap_info)
+        top_bar.addStretch()
+
+        self.btn_toggle_run = QPushButton("暂停监控")
+        self.btn_toggle_run.clicked.connect(self._toggle_running)
+        top_bar.addWidget(self.btn_toggle_run)
+
+        self.btn_mute = QPushButton("静音声音")
+        self.btn_mute.setCheckable(True)
+        self.btn_mute.toggled.connect(self._on_mute_toggled)
+        top_bar.addWidget(self.btn_mute)
+
+        self.btn_guard = QPushButton("○ 开启驻守 (推手机)")
+        self.btn_guard.setCheckable(True)
+        self.btn_guard.setToolTip(
+            "未开启 = 你在电脑前，仅电脑端星图与声音告警，不打扰手机；\n"
+            "开启驻守 = 离开电脑值守，触发预警时自动向手机推送通知。"
+        )
+        self.btn_guard.toggled.connect(self._on_guard_toggled)
+        top_bar.addWidget(self.btn_guard)
+
+        self.btn_sim_intel = QPushButton("模拟联盟预警")
+        self.btn_sim_intel.clicked.connect(
+            lambda: self._controller.trigger_simulated_alert(critical=False)
+        )
+        top_bar.addWidget(self.btn_sim_intel)
+
+        self.btn_sim_local = QPushButton("模拟本地进敌")
+        self.btn_sim_local.setProperty("accent", "danger")
+        self.btn_sim_local.clicked.connect(
+            lambda: self._controller.trigger_simulated_alert(critical=True)
+        )
+        top_bar.addWidget(self.btn_sim_local)
+
+        self.btn_save_all = QPushButton("保存并应用全部设置")
+        self.btn_save_all.setProperty("accent", "primary")
+        self.btn_save_all.clicked.connect(self._save_all_settings)
+        top_bar.addWidget(self.btn_save_all)
+
+        main_layout.addLayout(top_bar)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_dashboard_tab(), "◎ 战术星图（主界面）")
+
+        self.vision_tab = LocalVisionTab(
+            controller=self._controller,
+            hide_parent_window=self.hide,
+            show_parent_window=self._restore_from_pick,
+        )
+        self.vision_tab.zones_changed.connect(self._on_zones_changed)
+        self.tabs.addTab(self.vision_tab, "◉ 桌面 Local 识别（多开）")
+
+        self.tabs.addTab(self._build_intel_rules_tab(), "📜 联盟日志与声音规则")
+
+        self.notifiers_tab = NotifiersTab(self._controller)
+        self.tabs.addTab(self.notifiers_tab, "📱 手机与 IM 推送中心")
+
+        self.tabs.addTab(self._build_general_settings_tab(), "◈ 通用与默认设置")
+
+        main_layout.addWidget(self.tabs, 1)
+
+        self.statusBar().showMessage("EVE-Sentinel 已就绪")
+
+    def _build_dashboard_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        # Tactical starmap: all live info (position, threats, Local vision, push) is overlaid here
+        self.starmap_view = TacticalStarmapWidget(self._controller.starmap)
+        self.starmap_view.system_selected.connect(self._on_map_system_selected)
+        self.starmap_view.region_changed.connect(self._on_map_region_changed)
+
+        layout.addLayout(self._build_map_toolbar())
+        self._apply_map_mode_ui(self.starmap_view.mode)
+        if self.starmap_view.active_region_id is not None:
+            self._on_map_region_changed(self.starmap_view.active_region_id)
+
+        # Collapsible alert timeline under the map
+        feed_box = QGroupBox("预警时间线（最新置顶 · 单击行在星图定位 · 双击看详情）")
+        feed_layout = QVBoxLayout(feed_box)
+        feed_layout.setContentsMargins(6, 4, 6, 6)
+
+        feed_tools = QHBoxLayout()
+        self.lbl_notify_receipt = QLabel("手机推送状态：尚无发送记录")
+        self.lbl_notify_receipt.setStyleSheet("color: #94a3b8;")
+        btn_clear_feed = QPushButton("清空记录")
+        btn_clear_feed.clicked.connect(self._clear_alert_table)
+        feed_tools.addWidget(self.lbl_notify_receipt, 1)
+        feed_tools.addWidget(btn_clear_feed)
+        feed_layout.addLayout(feed_tools)
+
+        self.alert_table = QTableWidget(0, 6)
+        self.alert_table.setHorizontalHeaderLabels(
+            ["时间", "级别", "来源", "星系 / 跳数", "预警标题", "详情摘要"]
+        )
+        self.alert_table.setAlternatingRowColors(True)
+        self.alert_table.setShowGrid(False)
+        self.alert_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.alert_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.alert_table.verticalHeader().setVisible(False)
+        self.alert_table.verticalHeader().setDefaultSectionSize(32)
+        hdr = self.alert_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(4, 290)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.alert_table.cellDoubleClicked.connect(self._on_alert_double_clicked)
+        self.alert_table.cellClicked.connect(self._on_alert_clicked)
+        feed_layout.addWidget(self.alert_table, 1)
+
+        self.dash_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.dash_splitter.addWidget(self.starmap_view)
+        self.dash_splitter.addWidget(feed_box)
+        self.dash_splitter.setStretchFactor(0, 4)
+        self.dash_splitter.setStretchFactor(1, 1)
+        self.dash_splitter.setCollapsible(0, False)
+        self.dash_splitter.setSizes([520, 170])
+        layout.addWidget(self.dash_splitter, 1)
+        return page
+
+    def _build_map_toolbar(self) -> QHBoxLayout:
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+
+        self.btn_mode_smt = QPushButton("规整星域图")
+        self.btn_mode_smt.setToolTip("SMT / DOTLAN 风格规整星域网格图（圆角星系方框）")
+        self.btn_mode_smt.clicked.connect(lambda: self._switch_map_mode("smt"))
+        self.btn_mode_local = QPushButton("周边星门图")
+        self.btn_mode_local.setToolTip("原版：以我为中心的周边 N 跳星门图")
+        self.btn_mode_local.clicked.connect(lambda: self._switch_map_mode("local"))
+        bar.addWidget(self.btn_mode_smt)
+        bar.addWidget(self.btn_mode_local)
+
+        self.lbl_region = QLabel("星域:")
+        self.combo_region = QComboBox()
+        self.combo_region.setMinimumWidth(145)
+        init_lang = self._controller.config.system_name_lang
+        for rid, rname in self._controller.starmap.list_layout_regions(lang=init_lang):
+            self.combo_region.addItem(rname, rid)
+        self.combo_region.currentIndexChanged.connect(self._on_region_combo_changed)
+        bar.addWidget(self.lbl_region)
+        bar.addWidget(self.combo_region)
+
+        self.btn_name_lang = QPushButton("中/英: 中文" if init_lang == "zh" else "中/英: EN")
+        self.btn_name_lang.setToolTip("一键切换星系与星域名显示语言（中文优先 ⇄ 英文原名）")
+        self.btn_name_lang.clicked.connect(self._toggle_system_name_lang)
+        bar.addWidget(self.btn_name_lang)
+
+        self.lbl_map_range = QLabel("视野:")
+        self.spin_map_range = QSpinBox()
+        self.spin_map_range.setRange(1, 12)
+        self.spin_map_range.setValue(5)
+        self.spin_map_range.setSuffix(" 跳")
+        self.spin_map_range.setMinimumWidth(68)
+        self.spin_map_range.valueChanged.connect(lambda v: self.starmap_view.set_jump_range(v))
+        bar.addWidget(self.lbl_map_range)
+        bar.addWidget(self.spin_map_range)
+
+        self.edit_map_search = QLineEdit()
+        self.edit_map_search.setPlaceholderText("搜索星系（中/英均可，如 吉他、TDP-T3）回车定位…")
+        self.edit_map_search.setClearButtonEnabled(True)
+        self._map_completer = QCompleter(
+            self._controller.starmap.all_completion_labels(lang=init_lang), self
+        )
+        self._map_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._map_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self._map_completer.setMaxVisibleItems(12)
+        self._map_completer.activated.connect(self._on_map_search_activated)
+        self.edit_map_search.setCompleter(self._map_completer)
+        self.edit_map_search.returnPressed.connect(
+            lambda: self._on_map_search_activated(self.edit_map_search.text())
+        )
+        bar.addWidget(self.edit_map_search, 1)
+
+        btn_locate = QPushButton("定位")
+        btn_locate.clicked.connect(
+            lambda: self._on_map_search_activated(self.edit_map_search.text())
+        )
+        bar.addWidget(btn_locate)
+
+        self.combo_focus_char = QComboBox()
+        self.combo_focus_char.setMinimumWidth(145)
+        self.combo_focus_char.setToolTip(
+            "选择星图居中与跟随的主视角角色（预警跳数始终对全部在线角色同时生效）"
+        )
+        self.combo_focus_char.addItem("视角: 自动跟随", "")
+        self.combo_focus_char.currentIndexChanged.connect(self._on_focus_char_changed)
+        bar.addWidget(self.combo_focus_char)
+
+        btn_self = QPushButton("◎ 回到位置")
+        btn_self.setProperty("accent", "primary")
+        btn_self.setToolTip("将当前选定视角角色所在星系居中并放大到清晰战术视野")
+        btn_self.clicked.connect(self._on_map_focus_self)
+        bar.addWidget(btn_self)
+
+        btn_fit_all = QPushButton("全图")
+        btn_fit_all.setToolTip("缩放适应当前整个星域总览")
+        btn_fit_all.clicked.connect(lambda: self.starmap_view.reset_view())
+        bar.addWidget(btn_fit_all)
+
+        self.btn_hide_hud = QPushButton("隐藏浮层")
+        self.btn_hide_hud.setCheckable(True)
+        self.btn_hide_hud.setToolTip("一键彻底隐藏/显示星图左上与右上浮层卡片（也可直接点击浮层标题单独收起）")
+        self.btn_hide_hud.toggled.connect(self._on_hide_hud_toggled)
+        bar.addWidget(self.btn_hide_hud)
+
+        bar.addWidget(QLabel("保留:"))
+        self.spin_threat_ttl = QSpinBox()
+        self.spin_threat_ttl.setRange(1, 60)
+        self.spin_threat_ttl.setValue(5)
+        self.spin_threat_ttl.setSuffix(" 分")
+        self.spin_threat_ttl.setMinimumWidth(64)
+        self.spin_threat_ttl.valueChanged.connect(
+            lambda v: self.starmap_view.set_threat_ttl(v * 60)
+        )
+        bar.addWidget(self.spin_threat_ttl)
+
+        btn_clear_marks = QPushButton("清除星图标记")
+        btn_clear_marks.clicked.connect(lambda: self.starmap_view.clear_threats())
+        bar.addWidget(btn_clear_marks)
+        return bar
+
+    def _build_intel_rules_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        cfg = self._controller.config
+
+        # Log directory & channel selection
+        log_box = QGroupBox("EVE 聊天日志目录与联盟预警频道")
+        log_layout = QVBoxLayout(log_box)
+
+        dir_row = QHBoxLayout()
+        self.edit_log_dir = QLineEdit(cfg.log_dir)
+        btn_browse_dir = QPushButton("浏览...")
+        btn_browse_dir.clicked.connect(self._browse_log_dir)
+        btn_rescan = QPushButton("扫描可用频道")
+        btn_rescan.setProperty("accent", "primary")
+        btn_rescan.clicked.connect(self._scan_channels_to_list)
+        dir_row.addWidget(QLabel("Chatlogs 路径:"))
+        dir_row.addWidget(self.edit_log_dir, 1)
+        dir_row.addWidget(btn_browse_dir)
+        dir_row.addWidget(btn_rescan)
+        log_layout.addLayout(dir_row)
+
+        ch_tip = QLabel(
+            "勾选你要监控的联盟 Intel / 预警频道（支持同时勾选多个；若新加入频道，点「扫描可用频道」刷新）："
+        )
+        ch_tip.setStyleSheet("color: #94a3b8;")
+        log_layout.addWidget(ch_tip)
+
+        self.channel_list = QListWidget()
+        self.channel_list.setMinimumHeight(140)
+        self.channel_list.setMaximumHeight(200)
+        log_layout.addWidget(self.channel_list)
+
+        custom_ch_row = QHBoxLayout()
+        self.edit_custom_ch = QLineEdit()
+        self.edit_custom_ch.setPlaceholderText("也可手动输入频道名添加，例如：Alliance Intel")
+        btn_add_ch = QPushButton("添加频道")
+        btn_add_ch.clicked.connect(self._add_custom_channel)
+        custom_ch_row.addWidget(self.edit_custom_ch, 1)
+        custom_ch_row.addWidget(btn_add_ch)
+        log_layout.addLayout(custom_ch_row)
+
+        layout.addWidget(log_box)
+
+        # Jump & cooldown rules
+        rule_box = QGroupBox("跳数警戒与防刷屏策略")
+        rf = QFormLayout(rule_box)
+
+        jump_row = QHBoxLayout()
+        self.spin_jumps_high = QSpinBox()
+        self.spin_jumps_high.setRange(0, 30)
+        self.spin_jumps_high.setValue(cfg.alert_jumps_high)
+        self.spin_jumps_med = QSpinBox()
+        self.spin_jumps_med.setRange(0, 50)
+        self.spin_jumps_med.setValue(cfg.alert_jumps_medium)
+        jump_row.addWidget(QLabel("高危推送跳数 ≤"))
+        jump_row.addWidget(self.spin_jumps_high)
+        jump_row.addSpacing(14)
+        jump_row.addWidget(QLabel("关注高亮跳数 ≤"))
+        jump_row.addWidget(self.spin_jumps_med)
+        jump_row.addStretch()
+        rf.addRow("跳数阈值：", jump_row)
+
+        time_row = QHBoxLayout()
+        self.spin_cooldown = QSpinBox()
+        self.spin_cooldown.setRange(0, 600)
+        self.spin_cooldown.setValue(cfg.cooldown_seconds)
+        self.spin_grace = QSpinBox()
+        self.spin_grace.setRange(0, 30)
+        self.spin_grace.setValue(cfg.gate_jump_grace_seconds)
+        self.spin_interval = QSpinBox()
+        self.spin_interval.setRange(250, 5000)
+        self.spin_interval.setSingleStep(50)
+        self.spin_interval.setValue(cfg.vision_interval_ms)
+        time_row.addWidget(QLabel("防刷屏冷却(秒):"))
+        time_row.addWidget(self.spin_cooldown)
+        time_row.addSpacing(12)
+        time_row.addWidget(QLabel("过门静默宽限(秒):"))
+        time_row.addWidget(self.spin_grace)
+        time_row.addSpacing(12)
+        time_row.addWidget(QLabel("视觉检测间隔(ms):"))
+        time_row.addWidget(self.spin_interval)
+        time_row.addStretch()
+        rf.addRow("防误报与频率：", time_row)
+
+        opt_row = QHBoxLayout()
+        self.chk_alert_no_loc = QCheckBox("未定位到角色星系时仍触发高危报警")
+        self.chk_alert_no_loc.setChecked(cfg.alert_without_location)
+        self.chk_alert_clear = QCheckBox("清场 (clr) 也语音/手机通知")
+        self.chk_alert_clear.setChecked(cfg.alert_on_clear)
+        self.chk_alert_kill = QCheckBox("击杀报告也按普通预警升级")
+        self.chk_alert_kill.setChecked(cfg.alert_on_kill)
+        opt_row.addWidget(self.chk_alert_no_loc)
+        opt_row.addWidget(self.chk_alert_clear)
+        opt_row.addWidget(self.chk_alert_kill)
+        opt_row.addStretch()
+        rf.addRow("附加选项：", opt_row)
+
+        self.edit_ignored_kw = QPlainTextEdit("\n".join(cfg.ignored_keywords))
+        self.edit_ignored_kw.setMaximumHeight(68)
+        self.edit_ignored_kw.setPlaceholderText("每行一个忽略关键词（命中不报警）")
+        rf.addRow("忽略关键词：", self.edit_ignored_kw)
+
+        self.edit_whitelist = QPlainTextEdit("\n".join(cfg.whitelist_speakers))
+        self.edit_whitelist.setMaximumHeight(60)
+        self.edit_whitelist.setPlaceholderText("每行一个忽略的发言人角色名")
+        rf.addRow("忽略发言人：", self.edit_whitelist)
+
+        layout.addWidget(rule_box)
+
+        # Local Audio & TTS settings
+        audio_box = QGroupBox("电脑本地警报音与语音播报（Windows SAPI）")
+        af = QFormLayout(audio_box)
+        acfg = cfg.audio
+
+        a_row1 = QHBoxLayout()
+        self.chk_audio_en = QCheckBox("启用电脑声音提醒")
+        self.chk_audio_en.setChecked(acfg.enabled)
+        self.chk_sound_en = QCheckBox("播放警报提示音")
+        self.chk_sound_en.setChecked(acfg.sound_enabled)
+        self.chk_tts_en = QCheckBox("启用中文语音播报 (TTS)")
+        self.chk_tts_en.setChecked(acfg.tts_enabled)
+        self.chk_speak_med = QCheckBox("关注跳数也语音播报")
+        self.chk_speak_med.setChecked(acfg.speak_medium)
+        a_row1.addWidget(self.chk_audio_en)
+        a_row1.addWidget(self.chk_sound_en)
+        a_row1.addWidget(self.chk_tts_en)
+        a_row1.addWidget(self.chk_speak_med)
+        a_row1.addStretch()
+        af.addRow("开关：", a_row1)
+
+        a_row2 = QHBoxLayout()
+        self.spin_tts_rate = QSpinBox()
+        self.spin_tts_rate.setRange(-8, 8)
+        self.spin_tts_rate.setValue(acfg.tts_rate)
+        self.spin_tts_vol = QSpinBox()
+        self.spin_tts_vol.setRange(0, 100)
+        self.spin_tts_vol.setValue(acfg.tts_volume)
+        btn_test_audio = QPushButton("测试警报音与语音")
+        btn_test_audio.setProperty("accent", "success")
+        btn_test_audio.clicked.connect(self._test_audio_live)
+        a_row2.addWidget(QLabel("TTS 语速 (-8~8):"))
+        a_row2.addWidget(self.spin_tts_rate)
+        a_row2.addSpacing(12)
+        a_row2.addWidget(QLabel("TTS 音量 (0~100):"))
+        a_row2.addWidget(self.spin_tts_vol)
+        a_row2.addSpacing(16)
+        a_row2.addWidget(btn_test_audio)
+        a_row2.addStretch()
+        af.addRow("播报参数：", a_row2)
+
+        self.edit_crit_wav = QLineEdit(acfg.custom_critical_wav)
+        self.edit_crit_wav.setPlaceholderText("留空使用内置科幻紧急警报 WAV，可填自定义 .wav 路径")
+        self.edit_high_wav = QLineEdit(acfg.custom_high_wav)
+        self.edit_high_wav.setPlaceholderText("留空使用内置高危提示音 WAV，可填自定义 .wav 路径")
+        af.addRow("紧急警报 WAV：", self.edit_crit_wav)
+        af.addRow("高危提示 WAV：", self.edit_high_wav)
+
+        layout.addWidget(audio_box)
+        layout.addStretch()
+        scroll.setWidget(page)
+        return scroll
+
+    def _build_general_settings_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        cfg = self._controller.config
+
+        hint = QLabel(
+            "在这里集中管理软件的默认启动行为、星图偏好与新增监控区默认模板。"
+            "修改后点击右上角「保存并应用全部设置」即可永久生效。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #94a3b8;")
+        layout.addWidget(hint)
+
+        # 0. Appearance, roundness & typography (live preview!)
+        theme_box = QGroupBox("界面外观、圆角与字体（切换即实时预览）")
+        tf = QFormLayout(theme_box)
+
+        self.combo_ui_theme = QComboBox()
+        for key, meta in THEME_PRESETS.items():
+            self.combo_ui_theme.addItem(str(meta["label"]), key)
+        t_idx = self.combo_ui_theme.findData(cfg.ui_theme)
+        self.combo_ui_theme.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+        self.combo_ui_theme.currentIndexChanged.connect(self._preview_visual_theme)
+        tf.addRow("圆角与视觉主题：", self.combo_ui_theme)
+
+        font_row = QHBoxLayout()
+        self.combo_ui_font = QComboBox()
+        for label, fam in (
+            ("微软雅黑 UI（默认）", "Microsoft YaHei UI"),
+            ("思源黑体 (Noto Sans SC)", "Noto Sans SC"),
+            ("等线 (DengXian)", "DengXian"),
+            ("Segoe UI", "Segoe UI"),
+        ):
+            self.combo_ui_font.addItem(label, fam)
+        uf_idx = self.combo_ui_font.findData(cfg.ui_font_family)
+        self.combo_ui_font.setCurrentIndex(uf_idx if uf_idx >= 0 else 0)
+        self.combo_ui_font.currentIndexChanged.connect(self._preview_visual_theme)
+
+        self.combo_code_font = QComboBox()
+        for label, fam in (
+            ("Bahnschrift（紧凑科幻体 · 默认）", "Bahnschrift"),
+            ("Cascadia Mono（现代等宽）", "Cascadia Mono"),
+            ("Consolas（经典等宽）", "Consolas"),
+            ("微软雅黑 UI", "Microsoft YaHei UI"),
+        ):
+            self.combo_code_font.addItem(label, fam)
+        cf_idx = self.combo_code_font.findData(cfg.code_font_family)
+        self.combo_code_font.setCurrentIndex(cf_idx if cf_idx >= 0 else 0)
+        self.combo_code_font.currentIndexChanged.connect(self._preview_visual_theme)
+
+        self.spin_ui_font_size = QSpinBox()
+        self.spin_ui_font_size.setRange(12, 16)
+        self.spin_ui_font_size.setSuffix(" px")
+        self.spin_ui_font_size.setValue(cfg.ui_font_size)
+        self.spin_ui_font_size.valueChanged.connect(self._preview_visual_theme)
+
+        font_row.addWidget(QLabel("界面字体:"))
+        font_row.addWidget(self.combo_ui_font)
+        font_row.addSpacing(10)
+        font_row.addWidget(QLabel("星系/数字:"))
+        font_row.addWidget(self.combo_code_font)
+        font_row.addSpacing(10)
+        font_row.addWidget(QLabel("字号:"))
+        font_row.addWidget(self.spin_ui_font_size)
+        font_row.addStretch()
+        tf.addRow("字体与字号：", font_row)
+        layout.addWidget(theme_box)
+
+        # 1. Window & startup behavior
+        win_box = QGroupBox("窗口关闭与启动默认行为")
+        wf = QFormLayout(win_box)
+
+        self.chk_min_tray = QCheckBox("点击窗口右上角关闭 (×) 时最小化到系统托盘（不勾选则直接退出程序）")
+        self.chk_min_tray.setChecked(cfg.minimize_to_tray)
+        wf.addRow("关闭按钮：", self.chk_min_tray)
+
+        self.chk_auto_start = QCheckBox("启动软件后自动开始监控联盟日志与桌面/窗口 Local")
+        self.chk_auto_start.setChecked(cfg.auto_start_monitoring)
+        wf.addRow("自动监控：", self.chk_auto_start)
+
+        self.chk_def_guard = QCheckBox("启动时默认开启【离席驻守模式】（自动允许推送手机）")
+        self.chk_def_guard.setChecked(cfg.default_guard_mode)
+        wf.addRow("默认驻守：", self.chk_def_guard)
+
+        self.chk_tray_toast = QCheckBox("高危 / 紧急预警时弹出 Windows 右下角托盘横幅通知")
+        self.chk_tray_toast.setChecked(cfg.show_tray_toast)
+        wf.addRow("托盘横幅：", self.chk_tray_toast)
+        layout.addWidget(win_box)
+
+        # 2. Starmap defaults
+        map_box = QGroupBox("主界面星图默认偏好")
+        mf = QFormLayout(map_box)
+
+        self.combo_def_map_mode = QComboBox()
+        self.combo_def_map_mode.addItem("规整星域图（SMT / DOTLAN 方框风格）", "smt")
+        self.combo_def_map_mode.addItem("周边星门图（原版 N 跳星门图）", "local")
+        self.combo_def_map_mode.setCurrentIndex(1 if cfg.default_map_mode == "local" else 0)
+        mf.addRow("默认星图视图：", self.combo_def_map_mode)
+
+        self.combo_name_lang = QComboBox()
+        self.combo_name_lang.addItem("中文优先（官中星系/星域名，如 吉他 · 伏尔戈）", "zh")
+        self.combo_name_lang.addItem("英文原名（如 Jita · The Forge）", "en")
+        self.combo_name_lang.setCurrentIndex(1 if cfg.system_name_lang == "en" else 0)
+        self.combo_name_lang.currentIndexChanged.connect(self._on_settings_name_lang_changed)
+        mf.addRow("星系/星域名称语言：", self.combo_name_lang)
+
+        self.combo_def_region = QComboBox()
+        self.combo_def_region.setMinimumWidth(220)
+        for rid, rname in self._controller.starmap.list_layout_regions(lang=cfg.system_name_lang):
+            self.combo_def_region.addItem(rname, rid)
+        r_idx = self.combo_def_region.findData(cfg.default_region_id)
+        if r_idx >= 0:
+            self.combo_def_region.setCurrentIndex(r_idx)
+        mf.addRow("未定位角色时默认星域：", self.combo_def_region)
+
+        zoom_row = QHBoxLayout()
+        self.spin_def_zoom = QDoubleSpinBox()
+        self.spin_def_zoom.setRange(1.0, 3.5)
+        self.spin_def_zoom.setSingleStep(0.15)
+        self.spin_def_zoom.setDecimals(2)
+        self.spin_def_zoom.setSuffix(" ×")
+        self.spin_def_zoom.setValue(cfg.default_map_zoom)
+        self.spin_def_jump_range = QSpinBox()
+        self.spin_def_jump_range.setRange(1, 12)
+        self.spin_def_jump_range.setSuffix(" 跳")
+        self.spin_def_jump_range.setValue(cfg.default_map_jump_range)
+        self.spin_def_ttl = QSpinBox()
+        self.spin_def_ttl.setRange(1, 60)
+        self.spin_def_ttl.setSuffix(" 分")
+        self.spin_def_ttl.setValue(cfg.threat_ttl_minutes)
+        zoom_row.addWidget(QLabel("居中定位默认倍率:"))
+        zoom_row.addWidget(self.spin_def_zoom)
+        zoom_row.addSpacing(14)
+        zoom_row.addWidget(QLabel("周边图默认视野:"))
+        zoom_row.addWidget(self.spin_def_jump_range)
+        zoom_row.addSpacing(14)
+        zoom_row.addWidget(QLabel("威胁标记保留:"))
+        zoom_row.addWidget(self.spin_def_ttl)
+        zoom_row.addStretch()
+        mf.addRow("视野与缩放：", zoom_row)
+
+        hud_row = QHBoxLayout()
+        self.chk_show_hud_status = QCheckBox("默认展开左上「本方态势」卡片")
+        self.chk_show_hud_status.setChecked(cfg.show_hud_status)
+        self.chk_show_hud_threats = QCheckBox("默认展开右上「威胁雷达」卡片（不勾选则默认收起为小角标）")
+        self.chk_show_hud_threats.setChecked(cfg.show_hud_threats)
+        hud_row.addWidget(self.chk_show_hud_status)
+        hud_row.addSpacing(12)
+        hud_row.addWidget(self.chk_show_hud_threats)
+        hud_row.addStretch()
+        mf.addRow("星图浮层：", hud_row)
+        layout.addWidget(map_box)
+
+        # 3. Default template for newly created Local watch zones
+        zone_box = QGroupBox("新增 Local 监控区的默认参数模板")
+        zf = QFormLayout(zone_box)
+
+        self.combo_def_cap = QComboBox()
+        self.combo_def_cap.addItem("桌面捕捉（按屏幕固定坐标 · mss）", "desktop")
+        self.combo_def_cap.addItem("窗口捕捉（绑定 EVE 窗口 · 移动跟随 & 遮挡可抓）", "window")
+        self.combo_def_cap.setCurrentIndex(1 if cfg.default_capture_mode == "window" else 0)
+        zf.addRow("默认捕捉方式：", self.combo_def_cap)
+
+        ztune_row = QHBoxLayout()
+        self.spin_def_offset = QSpinBox()
+        self.spin_def_offset.setRange(0, 5)
+        self.spin_def_offset.setValue(cfg.default_self_neutral_offset)
+        self.spin_def_confirm = QSpinBox()
+        self.spin_def_confirm.setRange(1, 6)
+        self.spin_def_confirm.setValue(cfg.default_confirm_frames)
+        ztune_row.addWidget(QLabel("默认自身无标抵消人数:"))
+        ztune_row.addWidget(self.spin_def_offset)
+        ztune_row.addSpacing(14)
+        ztune_row.addWidget(QLabel("默认连续命中确认帧数:"))
+        ztune_row.addWidget(self.spin_def_confirm)
+        ztune_row.addStretch()
+        zf.addRow("默认识别参数：", ztune_row)
+        layout.addWidget(zone_box)
+
+        # 4. Utility actions
+        act_row = QHBoxLayout()
+        btn_reset_def = QPushButton("恢复本页默认推荐值")
+        btn_reset_def.clicked.connect(self._reset_general_defaults)
+        btn_open_cfg = QPushButton("打开配置文件目录 (data/)")
+        btn_open_cfg.clicked.connect(self._open_config_dir)
+        btn_apply_now = QPushButton("立即保存并应用")
+        btn_apply_now.setProperty("accent", "primary")
+        btn_apply_now.clicked.connect(self._save_all_settings)
+        act_row.addWidget(btn_reset_def)
+        act_row.addWidget(btn_open_cfg)
+        act_row.addStretch()
+        act_row.addWidget(btn_apply_now)
+        layout.addLayout(act_row)
+
+        layout.addStretch()
+        scroll.setWidget(page)
+        return scroll
+
+    def _setup_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self._icon, self)
+        menu = QMenu()
+        act_show = QAction("显示主界面", self)
+        act_show.triggered.connect(self._restore_from_tray)
+        self.act_tray_guard = QAction("离席驻守（推送手机）", self)
+        self.act_tray_guard.setCheckable(True)
+        self.act_tray_guard.toggled.connect(self.btn_guard.setChecked)
+        act_mute = QAction("切换声音静音", self)
+        act_mute.triggered.connect(lambda: self.btn_mute.setChecked(not self.btn_mute.isChecked()))
+        act_quit = QAction("彻底退出 EVE-Sentinel", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_show)
+        menu.addAction(self.act_tray_guard)
+        menu.addAction(act_mute)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.setToolTip("EVE-Sentinel 欧服双通道预警")
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _connect_signals(self) -> None:
+        self._controller.alert_received.connect(self._on_alert_received)
+        self._controller.locations_updated.connect(self._on_locations_updated)
+        self._controller.vision_snapshot.connect(self._on_vision_snapshot)
+        self._controller.notify_result.connect(self._on_notify_result)
+        self._controller.status_message.connect(self.statusBar().showMessage)
+        self._controller.running_changed.connect(self._on_running_changed)
+        self._controller.guard_mode_changed.connect(self._on_guard_mode_changed)
+
+    def _scan_channels_to_list(self) -> None:
+        selected = set(c.lower() for c in self._get_checked_channels())
+        if not selected:
+            selected = set(c.lower() for c in self._controller.config.intel_channels)
+
+        found = self._controller.discover_available_channels(self.edit_log_dir.text().strip())
+        # Keep any previously saved channels even if no recent log file
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for ch in list(self._controller.config.intel_channels) + found:
+            key = ch.lower()
+            if key not in seen:
+                seen.add(key)
+                ordered.append(ch)
+
+        # Bubble channels containing "intel" or "预警" to the top for convenience
+        ordered.sort(
+            key=lambda name: (
+                0 if ("intel" in name.lower() or "预警" in name or "警戒" in name) else 1
+            )
+        )
+
+        self.channel_list.clear()
+        for ch in ordered:
+            item = QListWidgetItem(ch)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked if ch.lower() in selected else Qt.CheckState.Unchecked
+            )
+            self.channel_list.addItem(item)
+
+        if not selected and ordered:
+            self.statusBar().showMessage(
+                f"已扫描到 {len(ordered)} 个频道，请前往「联盟日志与声音规则」勾选你的联盟预警频道并保存"
+            )
+
+    def _add_custom_channel(self) -> None:
+        name = self.edit_custom_ch.text().strip()
+        if not name:
+            return
+        for i in range(self.channel_list.count()):
+            if self.channel_list.item(i).text().lower() == name.lower():
+                self.channel_list.item(i).setCheckState(Qt.CheckState.Checked)
+                self.edit_custom_ch.clear()
+                return
+        item = QListWidgetItem(name)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked)
+        self.channel_list.insertItem(0, item)
+        self.edit_custom_ch.clear()
+
+    def _get_checked_channels(self) -> list[str]:
+        res: list[str] = []
+        for i in range(self.channel_list.count()):
+            item = self.channel_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                res.append(item.text().strip())
+        return res
+
+    def _browse_log_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择 EVE Chatlogs 目录", self.edit_log_dir.text().strip()
+        )
+        if chosen:
+            self.edit_log_dir.setText(chosen)
+            self._scan_channels_to_list()
+
+    def _collect_full_config(self) -> AppConfig:
+        ignored = [
+            line.strip()
+            for line in self.edit_ignored_kw.toPlainText().splitlines()
+            if line.strip()
+        ]
+        whitelist = [
+            line.strip()
+            for line in self.edit_whitelist.toPlainText().splitlines()
+            if line.strip()
+        ]
+        return AppConfig(
+            log_dir=self.edit_log_dir.text().strip(),
+            intel_channels=self._get_checked_channels(),
+            local_channel_prefixes=list(self._controller.config.local_channel_prefixes),
+            alert_jumps_high=self.spin_jumps_high.value(),
+            alert_jumps_medium=self.spin_jumps_med.value(),
+            alert_without_location=self.chk_alert_no_loc.isChecked(),
+            alert_on_clear=self.chk_alert_clear.isChecked(),
+            alert_on_kill=self.chk_alert_kill.isChecked(),
+            minimize_to_tray=self.chk_min_tray.isChecked(),
+            auto_start_monitoring=self.chk_auto_start.isChecked(),
+            default_guard_mode=self.chk_def_guard.isChecked(),
+            show_tray_toast=self.chk_tray_toast.isChecked(),
+            default_map_mode=str(self.combo_def_map_mode.currentData() or "smt"),
+            system_name_lang=str(self.combo_name_lang.currentData() or "zh"),
+            default_map_zoom=round(self.spin_def_zoom.value(), 2),
+            default_map_jump_range=self.spin_def_jump_range.value(),
+            threat_ttl_minutes=self.spin_def_ttl.value(),
+            default_region_id=int(self.combo_def_region.currentData() or 10000066),
+            show_hud_status=self.chk_show_hud_status.isChecked(),
+            show_hud_threats=self.chk_show_hud_threats.isChecked(),
+            ui_theme=str(self.combo_ui_theme.currentData() or "modern"),
+            ui_font_family=str(self.combo_ui_font.currentData() or "Microsoft YaHei UI"),
+            code_font_family=str(self.combo_code_font.currentData() or "Bahnschrift"),
+            ui_font_size=self.spin_ui_font_size.value(),
+            default_capture_mode=str(self.combo_def_cap.currentData() or "desktop"),
+            default_self_neutral_offset=self.spin_def_offset.value(),
+            default_confirm_frames=self.spin_def_confirm.value(),
+            cooldown_seconds=self.spin_cooldown.value(),
+            gate_jump_grace_seconds=self.spin_grace.value(),
+            vision_interval_ms=self.spin_interval.value(),
+            ignored_keywords=ignored,
+            whitelist_speakers=whitelist,
+            local_zones=self.vision_tab.get_zones(),
+            audio=AudioConfig(
+                enabled=self.chk_audio_en.isChecked(),
+                sound_enabled=self.chk_sound_en.isChecked(),
+                tts_enabled=self.chk_tts_en.isChecked(),
+                tts_rate=self.spin_tts_rate.value(),
+                tts_volume=self.spin_tts_vol.value(),
+                speak_medium=self.chk_speak_med.isChecked(),
+                custom_critical_wav=self.edit_crit_wav.text().strip(),
+                custom_high_wav=self.edit_high_wav.text().strip(),
+            ),
+            notifiers=self.notifiers_tab.collect_config(),
+        )
+
+    def _save_all_settings(self) -> None:
+        new_cfg = self._collect_full_config()
+        self._controller.apply_config(new_cfg, save=True)
+        self._apply_general_prefs_to_runtime(new_cfg, apply_view_defaults=False)
+        self._sync_hud_from_config()
+
+    def _apply_general_prefs_to_runtime(
+        self, cfg: AppConfig, apply_view_defaults: bool = False
+    ) -> None:
+        self._apply_visual_theme(
+            cfg.ui_theme, cfg.ui_font_family, cfg.code_font_family, cfg.ui_font_size
+        )
+        self._apply_system_name_lang(cfg.system_name_lang, sync_settings_combo=True)
+        self.starmap_view.set_focus_zoom(cfg.default_map_zoom)
+        self.starmap_view.set_default_region_id(cfg.default_region_id)
+        self.starmap_view.set_hud_defaults(cfg.show_hud_status, cfg.show_hud_threats)
+        if apply_view_defaults:
+            self._switch_map_mode(cfg.default_map_mode)
+            self.spin_map_range.setValue(cfg.default_map_jump_range)
+            self.spin_threat_ttl.setValue(cfg.threat_ttl_minutes)
+
+    def _preview_visual_theme(self) -> None:
+        self._apply_visual_theme(
+            str(self.combo_ui_theme.currentData() or "modern"),
+            str(self.combo_ui_font.currentData() or "Microsoft YaHei UI"),
+            str(self.combo_code_font.currentData() or "Bahnschrift"),
+            self.spin_ui_font_size.value(),
+        )
+
+    def _apply_visual_theme(
+        self, theme: str, ui_font: str, code_font: str, font_size: int
+    ) -> None:
+        self.setStyleSheet(build_stylesheet(theme=theme, ui_font=ui_font, font_size=font_size))
+        self.starmap_view.set_visual_theme(
+            theme=theme, ui_font=ui_font, code_font=code_font, font_size=font_size
+        )
+        row_h = max(28, int(font_size * 2.45))
+        self.alert_table.verticalHeader().setDefaultSectionSize(row_h)
+
+    def _toggle_system_name_lang(self) -> None:
+        nxt = "en" if self.starmap_view.name_lang == "zh" else "zh"
+        self._apply_system_name_lang(nxt, sync_settings_combo=True)
+        # Persist immediately so switching from the starmap toolbar survives restart
+        new_cfg = self._collect_full_config()
+        new_cfg.system_name_lang = nxt
+        self._controller.apply_config(new_cfg, save=True)
+        self.statusBar().showMessage(
+            "已切换为中文星系/星域名显示" if nxt == "zh" else "已切换为英文星系/星域名显示"
+        )
+
+    def _on_settings_name_lang_changed(self) -> None:
+        lang = str(self.combo_name_lang.currentData() or "zh")
+        self._apply_system_name_lang(lang, sync_settings_combo=False)
+
+    def _repopulate_region_combo(self, combo: QComboBox, lang: str) -> None:
+        curr_rid = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        for rid, rname in self._controller.starmap.list_layout_regions(lang=lang):
+            combo.addItem(rname, rid)
+        if curr_rid is not None:
+            idx = combo.findData(curr_rid)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def _apply_system_name_lang(self, lang: str, sync_settings_combo: bool = True) -> None:
+        target = "en" if str(lang or "zh").lower() == "en" else "zh"
+        self.starmap_view.set_name_lang(target)
+        self.btn_name_lang.setText("中/英: 中文" if target == "zh" else "中/英: EN")
+        if sync_settings_combo and hasattr(self, "combo_name_lang"):
+            self.combo_name_lang.blockSignals(True)
+            self.combo_name_lang.setCurrentIndex(1 if target == "en" else 0)
+            self.combo_name_lang.blockSignals(False)
+        self._repopulate_region_combo(self.combo_region, target)
+        if hasattr(self, "combo_def_region"):
+            self._repopulate_region_combo(self.combo_def_region, target)
+        # Refresh search completer labels
+        if hasattr(self, "_map_completer"):
+            from PySide6.QtCore import QStringListModel
+            self._map_completer.setModel(
+                QStringListModel(self._controller.starmap.all_completion_labels(lang=target), self._map_completer)
+            )
+        # Refresh character focus dropdown labels
+        locs = self._controller.alert_engine.get_locations()
+        if locs:
+            self._refresh_focus_char_combo(locs)
+        # Refresh existing alert timeline system column
+        for row in range(self.alert_table.rowCount()):
+            item0 = self.alert_table.item(row, 0)
+            item3 = self.alert_table.item(row, 3)
+            ev: Optional[AlertEvent] = item0.data(Qt.ItemDataRole.UserRole) if item0 else None
+            if ev and item3:
+                sys_txt = (
+                    self._controller.starmap.format_system_name(ev.system_name, target)
+                    if ev.system_name
+                    else "-"
+                )
+                if ev.jumps is not None:
+                    sys_txt = f"{sys_txt} ({ev.jumps}跳)"
+                item3.setText(sys_txt)
+
+    def _on_hide_hud_toggled(self, hidden: bool) -> None:
+        self.starmap_view.set_hud_hidden_all(hidden)
+        self.btn_hide_hud.setText("显示浮层" if hidden else "隐藏浮层")
+
+    def _reset_general_defaults(self) -> None:
+        defaults = AppConfig()
+        self.chk_min_tray.setChecked(defaults.minimize_to_tray)
+        self.chk_auto_start.setChecked(defaults.auto_start_monitoring)
+        self.chk_def_guard.setChecked(defaults.default_guard_mode)
+        self.chk_tray_toast.setChecked(defaults.show_tray_toast)
+        self.combo_def_map_mode.setCurrentIndex(1 if defaults.default_map_mode == "local" else 0)
+        self.combo_name_lang.setCurrentIndex(1 if defaults.system_name_lang == "en" else 0)
+        r_idx = self.combo_def_region.findData(defaults.default_region_id)
+        if r_idx >= 0:
+            self.combo_def_region.setCurrentIndex(r_idx)
+        self.spin_def_zoom.setValue(defaults.default_map_zoom)
+        self.spin_def_jump_range.setValue(defaults.default_map_jump_range)
+        self.spin_def_ttl.setValue(defaults.threat_ttl_minutes)
+        self.chk_show_hud_status.setChecked(defaults.show_hud_status)
+        self.chk_show_hud_threats.setChecked(defaults.show_hud_threats)
+        self.combo_ui_theme.setCurrentIndex(max(0, self.combo_ui_theme.findData(defaults.ui_theme)))
+        self.combo_ui_font.setCurrentIndex(max(0, self.combo_ui_font.findData(defaults.ui_font_family)))
+        self.combo_code_font.setCurrentIndex(max(0, self.combo_code_font.findData(defaults.code_font_family)))
+        self.spin_ui_font_size.setValue(defaults.ui_font_size)
+        self.combo_def_cap.setCurrentIndex(1 if defaults.default_capture_mode == "window" else 0)
+        self.spin_def_offset.setValue(defaults.default_self_neutral_offset)
+        self.spin_def_confirm.setValue(defaults.default_confirm_frames)
+        self.statusBar().showMessage("已恢复通用设置默认值（点击「保存并应用」写入配置）")
+
+    def _open_config_dir(self) -> None:
+        cfg_dir = get_config_path().parent
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(cfg_dir)))
+
+    def _sync_hud_from_config(self) -> None:
+        cfg = self._controller.config
+        self.starmap_view.set_intel_channels(cfg.intel_channels)
+        locs = self._controller.alert_engine.get_locations()
+        if locs:
+            self._refresh_focus_char_combo(locs)
+            self.starmap_view.set_locations(locs)
+        self._refresh_vision_hud()
+        self._refresh_push_status_hud()
+
+    def _enabled_push_names(self) -> list[str]:
+        cfg = self._controller.config
+        return [
+            label
+            for label, sub in (
+                ("Bark", cfg.notifiers.bark),
+                ("ntfy(安卓)", cfg.notifiers.ntfy),
+                ("Discord", cfg.notifiers.discord),
+                ("Telegram", cfg.notifiers.telegram),
+                ("PushPlus", cfg.notifiers.pushplus),
+                ("飞书", cfg.notifiers.feishu),
+                ("钉钉", cfg.notifiers.dingtalk),
+                ("企微", cfg.notifiers.wecom),
+                ("QQ", cfg.notifiers.qq_onebot),
+            )
+            if sub.enabled
+        ]
+
+    def _refresh_push_status_hud(self) -> None:
+        enabled_push = self._enabled_push_names()
+        guard = self._controller.is_guard_mode
+        if not guard:
+            suffix = f"（已备妥 {'、'.join(enabled_push)}）" if enabled_push else "（尚未配置渠道）"
+            self.lbl_notify_receipt.setStyleSheet("color: #94a3b8;")
+            self.lbl_notify_receipt.setText(f"手机推送状态：在席模式 · 未开驻守不推手机{suffix}")
+            self.starmap_view.set_notify_line(f"📱 驻守未开：在电脑前不推手机{suffix}", "#94a3b8")
+        elif enabled_push:
+            ch = "、".join(enabled_push)
+            self.lbl_notify_receipt.setStyleSheet("color: #fbbf24; font-weight: 600;")
+            self.lbl_notify_receipt.setText(f"手机推送状态：● 驻守值守中 · 已激活 {ch}")
+            self.starmap_view.set_notify_line(f"📱 驻守推送已激活：{ch}", "#4ade80")
+        else:
+            self.lbl_notify_receipt.setStyleSheet("color: #f87171; font-weight: 600;")
+            self.lbl_notify_receipt.setText("手机推送状态：⚠ 已开启驻守，但尚未启用任何推送渠道！")
+            self.starmap_view.set_notify_line("⚠ 已开驻守，但尚未启用任何手机推送渠道！", "#f87171")
+
+    def _on_zones_changed(self, _zones: list) -> None:
+        # Auto-apply vision zone changes immediately so box picking takes effect right away
+        self._save_all_settings()
+
+    def _test_audio_live(self) -> None:
+        self._save_all_settings()
+        self._controller.test_audio()
+
+    def _toggle_running(self) -> None:
+        if self._controller.is_running:
+            self._controller.stop_monitoring()
+        else:
+            self._controller.start_monitoring()
+
+    def _on_running_changed(self, running: bool) -> None:
+        if running:
+            self.lbl_run_badge.setText("● 监控运行中")
+            self.lbl_run_badge.setStyleSheet(
+                "background-color: #14532d; color: #86efac; border: 1px solid #22c55e; "
+                "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
+            )
+            self.btn_toggle_run.setText("暂停监控")
+        else:
+            self.lbl_run_badge.setText("○ 监控已暂停")
+            self.lbl_run_badge.setStyleSheet(
+                "background-color: #3f2b0d; color: #fcd34d; border: 1px solid #f59e0b; "
+                "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
+            )
+            self.btn_toggle_run.setText("启动监控")
+        self.starmap_view.set_running(running)
+
+    def _on_mute_toggled(self, muted: bool) -> None:
+        self._controller.set_muted(muted)
+        self.btn_mute.setText("已静音 (点击恢复)" if muted else "静音声音")
+        self.starmap_view.set_muted(muted)
+
+    def _on_guard_toggled(self, enabled: bool) -> None:
+        self._controller.set_guard_mode(enabled)
+
+    def _on_guard_mode_changed(self, enabled: bool) -> None:
+        self.btn_guard.blockSignals(True)
+        self.btn_guard.setChecked(enabled)
+        self.btn_guard.blockSignals(False)
+        self.btn_guard.setText("● 驻守中 (手机推送开启)" if enabled else "○ 开启驻守 (推手机)")
+        self.btn_guard.setProperty("accent", "guard" if enabled else "")
+        self.btn_guard.style().unpolish(self.btn_guard)
+        self.btn_guard.style().polish(self.btn_guard)
+        self.act_tray_guard.blockSignals(True)
+        self.act_tray_guard.setChecked(enabled)
+        self.act_tray_guard.blockSignals(False)
+        self.starmap_view.set_guard_mode(enabled)
+        self._refresh_push_status_hud()
+
+    def _on_locations_updated(self, locations: list[CharacterLocation]) -> None:
+        self._refresh_focus_char_combo(locations)
+        self.starmap_view.set_locations(locations)
+
+    def _refresh_focus_char_combo(self, locations: list[CharacterLocation]) -> None:
+        current_char = str(self.combo_focus_char.currentData() or "")
+        self.combo_focus_char.blockSignals(True)
+        self.combo_focus_char.clear()
+        self.combo_focus_char.addItem("视角: 自动跟随", "")
+        sel_idx = 0
+        lang = self.starmap_view.name_lang
+        for loc in sorted(locations, key=lambda x: x.character_name.lower()):
+            sys_disp = self._controller.starmap.format_system_name(loc.system_name, lang)
+            self.combo_focus_char.addItem(
+                f"{loc.character_name} @ {sys_disp}", loc.character_name
+            )
+            if current_char and loc.character_name.lower() == current_char.lower():
+                sel_idx = self.combo_focus_char.count() - 1
+        self.combo_focus_char.setCurrentIndex(sel_idx)
+        self.combo_focus_char.blockSignals(False)
+
+    def _on_focus_char_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        char_name = str(self.combo_focus_char.itemData(idx) or "")
+        self.starmap_view.set_primary_character(char_name, center_now=True)
+
+    def _on_vision_snapshot(self, snap: LocalVisionSnapshot) -> None:
+        self._vision_latest[snap.zone_id] = snap
+        self._refresh_vision_hud()
+
+    def _refresh_vision_hud(self) -> None:
+        lines: list[tuple[str, str]] = []
+        for z in self._controller.config.local_zones:
+            if not z.enabled:
+                continue
+            s = self._vision_latest.get(z.id)
+            if not s:
+                lines.append((f"◉ {z.name}：等待首帧截图…", "#94a3b8"))
+                continue
+            if s.error:
+                lines.append((f"◉ {z.name}：错误 {s.error}", "#f87171"))
+                continue
+            cnt_txt = f"人数 {s.header_count}" if s.header_count is not None else "人数 --"
+            eff_neutral = max(0, s.neutral_rows - max(0, z.self_neutral_offset))
+            danger = (
+                (z.detect_red and s.red_rows > 0)
+                or (z.detect_orange and s.orange_rows > 0)
+                or (z.detect_neutral and eff_neutral > 0)
+            )
+            mark = "⚠" if danger else "◉"
+            lines.append((
+                f"{mark} {z.name}：{cnt_txt} · 红 {s.red_rows} / 橙 {s.orange_rows} / "
+                f"白 {eff_neutral} / 友 {s.friendly_rows}",
+                "#f87171" if danger else "#4ade80",
+            ))
+        self.starmap_view.set_vision_lines(lines)
+
+    def _on_alert_received(self, event: AlertEvent) -> None:
+        self.starmap_view.add_alert(event)
+        self.alert_table.insertRow(0)
+        src_map = {
+            AlertSource.INTEL_LOG: "联盟日志",
+            AlertSource.LOCAL_VISION: "本地视觉",
+            AlertSource.SYSTEM: "系统",
+        }
+        lang = self.starmap_view.name_lang
+        sys_txt = (
+            self._controller.starmap.format_system_name(event.system_name, lang)
+            if event.system_name
+            else "-"
+        )
+        if event.jumps is not None:
+            sys_txt = f"{sys_txt} ({event.jumps}跳)"
+        summary = event.message.replace("\n", " | ")
+
+        row_values = [
+            event.format_short_time(),
+            event.severity.label_zh,
+            src_map.get(event.source, str(event.source)),
+            sys_txt,
+            event.title,
+            summary,
+        ]
+        bg, fg = {
+            AlertSeverity.CRITICAL: (QColor("#450a0a"), QColor("#fecaca")),
+            AlertSeverity.HIGH: (QColor("#431407"), QColor("#fed7aa")),
+            AlertSeverity.MEDIUM: (QColor("#3b2f0b"), QColor("#fef08a")),
+            AlertSeverity.INFO: (QColor("#0f172a"), QColor("#cbd5e1")),
+        }[event.severity]
+
+        code_font = QFont(self._controller.config.code_font_family)
+        code_font.setPixelSize(self._controller.config.ui_font_size + 1)
+        for col, text in enumerate(row_values):
+            item = QTableWidgetItem(text)
+            item.setBackground(bg)
+            item.setForeground(fg)
+            if col in (0, 3):
+                item.setFont(code_font)
+            if col == 0:
+                item.setData(Qt.ItemDataRole.UserRole, event)
+            self.alert_table.setItem(0, col, item)
+
+        while self.alert_table.rowCount() > self.MAX_ALERT_ROWS:
+            self.alert_table.removeRow(self.alert_table.rowCount() - 1)
+
+        # System tray toast when enabled and minimized or for critical alerts (never for backfill)
+        if (
+            not event.is_backfill
+            and self._controller.config.show_tray_toast
+            and event.severity.rank >= AlertSeverity.HIGH.rank
+            and (not self.isVisible() or event.severity == AlertSeverity.CRITICAL)
+        ):
+            icon_type = (
+                QSystemTrayIcon.MessageIcon.Critical
+                if event.severity == AlertSeverity.CRITICAL
+                else QSystemTrayIcon.MessageIcon.Warning
+            )
+            self.tray.showMessage(
+                f"[EVE {event.severity.label_zh}] {event.title}",
+                event.message[:180],
+                icon_type,
+                5000,
+            )
+
+    def _on_notify_result(self, res: NotifyResult) -> None:
+        if res.ok:
+            self.lbl_notify_receipt.setStyleSheet("color: #4ade80;")
+            self.lbl_notify_receipt.setText(f"最近手机推送：✓ {res.provider} ({res.detail})")
+            self.starmap_view.set_notify_line(f"📱 推送 ✓ {res.provider}：{res.detail}", "#4ade80")
+        else:
+            self.lbl_notify_receipt.setStyleSheet("color: #f87171;")
+            self.lbl_notify_receipt.setText(f"最近手机推送：✗ {res.provider} ({res.detail})")
+            self.starmap_view.set_notify_line(f"📱 推送 ✗ {res.provider}：{res.detail}", "#f87171")
+
+    def _on_map_search_activated(self, text: str) -> None:
+        raw = (text or "").strip()
+        if not raw:
+            return
+        # Completion labels look like "吉他 (Jita) · 伏尔戈" -> take the system part
+        name = raw.split(" · ")[0].split(" (")[0].strip()
+        lang = self.starmap_view.name_lang
+        if self.starmap_view.focus_system(name):
+            disp = self._controller.starmap.format_system_name(name, lang)
+            self.statusBar().showMessage(f"星图已定位到 {disp}")
+            return
+        hits = self._controller.starmap.search_systems(name, limit=1)
+        if hits and self.starmap_view.focus_system(hits[0].name):
+            self.statusBar().showMessage(f"星图已定位到 {hits[0].display_name(lang)}")
+        else:
+            self.statusBar().showMessage(f"未找到星系：{name}")
+
+    def _on_map_focus_self(self) -> None:
+        self.starmap_view.focus_self()
+        self.edit_map_search.clear()
+
+    def _switch_map_mode(self, mode: str) -> None:
+        self.starmap_view.set_mode(mode)
+        self._apply_map_mode_ui(self.starmap_view.mode)
+
+    def _apply_map_mode_ui(self, mode: str) -> None:
+        is_smt = mode == "smt"
+        for btn, active in ((self.btn_mode_smt, is_smt), (self.btn_mode_local, not is_smt)):
+            btn.setProperty("accent", "primary" if active else "")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self.lbl_region.setVisible(is_smt)
+        self.combo_region.setVisible(is_smt)
+        self.lbl_map_range.setVisible(not is_smt)
+        self.spin_map_range.setVisible(not is_smt)
+
+    def _on_region_combo_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        rid = self.combo_region.itemData(idx)
+        if rid is not None:
+            self.starmap_view.set_region(int(rid))
+
+    def _on_map_region_changed(self, region_id: int) -> None:
+        idx = self.combo_region.findData(region_id)
+        if idx >= 0 and idx != self.combo_region.currentIndex():
+            self.combo_region.blockSignals(True)
+            self.combo_region.setCurrentIndex(idx)
+            self.combo_region.blockSignals(False)
+
+    def _on_map_system_selected(self, name: str) -> None:
+        sys_obj = self._controller.starmap.resolve_name(name)
+        if not sys_obj:
+            return
+        own = self.starmap_view.own_system_ids()
+        jumps_txt = ""
+        if own:
+            dists = [self._controller.starmap.shortest_jumps(o, sys_obj.system_id) for o in own]
+            valid = [d for d in dists if d is not None]
+            if valid:
+                jumps_txt = f" · 距最近角色 {min(valid)} 跳"
+        self.statusBar().showMessage(
+            f"选中 {sys_obj.display_name(self.starmap_view.name_lang)} · "
+            f"{sys_obj.display_region(self.starmap_view.name_lang)} · 安等 {sys_obj.security:.2f}{jumps_txt}"
+        )
+
+    def _on_alert_clicked(self, row: int, _col: int) -> None:
+        item = self.alert_table.item(row, 0)
+        event: Optional[AlertEvent] = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if event and event.system_name:
+            self.starmap_view.focus_system(event.system_name)
+
+    def _on_alert_double_clicked(self, row: int, _col: int) -> None:
+        item = self.alert_table.item(row, 0)
+        if not item:
+            return
+        event: Optional[AlertEvent] = item.data(Qt.ItemDataRole.UserRole)
+        if not event:
+            return
+        QMessageBox.information(
+            self,
+            f"预警详情 · {event.severity.label_zh}",
+            f"标题：{event.title}\n时间：{event.timestamp.strftime('%Y-%m-%d %H:%M:%S')}\n\n{event.message}",
+        )
+
+    def _clear_alert_table(self) -> None:
+        self.alert_table.setRowCount(0)
+
+    def _restore_from_pick(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_from_tray()
+
+    def _quit_app(self) -> None:
+        self._really_quit = True
+        self._controller.shutdown()
+        self.tray.hide()
+        QApplication.quit()
+
+    def closeEvent(self, event) -> None:
+        if self._really_quit or not self._controller.config.minimize_to_tray:
+            self._controller.shutdown()
+            self.tray.hide()
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        self.tray.showMessage(
+            "EVE-Sentinel 已最小化到托盘",
+            "仍在后台持续守护你的本地和联盟频道预警，双击托盘图标可恢复窗口。",
+            QSystemTrayIcon.MessageIcon.Information,
+            3000,
+        )

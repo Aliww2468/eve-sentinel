@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/config.json
+data/crash.log
+data/sounds/*.wav

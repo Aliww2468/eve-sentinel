@@ -1,0 +1,684 @@
+"""Tests for all 8 notification providers and offscreen PySide6 GUI smoke test."""
+
+from __future__ import annotations
+
+import json
+import os
+
+import httpx
+
+from eve_sentinel.config import (
+    AppConfig,
+    BarkConfig,
+    DingTalkConfig,
+    DiscordConfig,
+    FeishuConfig,
+    PushPlusConfig,
+    QQOneBotConfig,
+    TelegramConfig,
+    WeComConfig,
+)
+from eve_sentinel.models import AlertEvent, AlertSeverity, AlertSource
+from eve_sentinel.notifiers.providers import (
+    send_bark,
+    send_dingtalk,
+    send_discord,
+    send_feishu,
+    send_pushplus,
+    send_qq_onebot,
+    send_telegram,
+    send_wecom,
+)
+
+
+def _sample_event(sev: AlertSeverity = AlertSeverity.CRITICAL) -> AlertEvent:
+    return AlertEvent(
+        severity=sev,
+        source=AlertSource.LOCAL_VISION,
+        title="[本地视觉] 主号本地：白名中立 1 人",
+        message="当前星系：TDP-T3\n标题人数：2",
+        system_name="TDP-T3",
+        jumps=0,
+    )
+
+
+def test_all_eight_notification_providers_payloads() -> None:
+    captured: list[tuple[str, dict, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((str(request.url), dict(request.headers), body))
+        url = str(request.url)
+        if "day.app" in url or "pushplus" in url:
+            return httpx.Response(200, json={"code": 200, "message": "success"})
+        if "telegram" in url:
+            return httpx.Response(200, json={"ok": True})
+        if "feishu" in url:
+            return httpx.Response(200, json={"code": 0})
+        if "dingtalk" in url or "weixin" in url:
+            return httpx.Response(200, json={"errcode": 0})
+        if "send_private_msg" in url or "send_group_msg" in url:
+            return httpx.Response(200, json={"status": "ok", "retcode": 0})
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
+    ev = _sample_event(AlertSeverity.CRITICAL)
+
+    with httpx.Client(transport=transport) as client:
+        r_bark = send_bark(BarkConfig(enabled=True, device_key="TESTKEY"), ev, client)
+        assert r_bark.ok
+
+        r_dc = send_discord(
+            DiscordConfig(enabled=True, webhook_url="https://discord.com/api/webhooks/1/abc", mention="@here"),
+            ev,
+            client,
+        )
+        assert r_dc.ok
+
+        r_tg = send_telegram(
+            TelegramConfig(enabled=True, bot_token="123:tok", chat_id="999"),
+            ev,
+            client,
+        )
+        assert r_tg.ok
+
+        r_pp = send_pushplus(PushPlusConfig(enabled=True, token="pptok"), ev, client)
+        assert r_pp.ok
+
+        r_fs = send_feishu(
+            FeishuConfig(enabled=True, webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/x", secret="mysec"),
+            ev,
+            client,
+        )
+        assert r_fs.ok
+
+        r_dt = send_dingtalk(
+            DingTalkConfig(enabled=True, webhook_url="https://oapi.dingtalk.com/robot/send?access_token=abc", secret="SEC123"),
+            ev,
+            client,
+        )
+        assert r_dt.ok
+
+        r_wc = send_wecom(
+            WeComConfig(enabled=True, webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc"),
+            ev,
+            client,
+        )
+        assert r_wc.ok
+
+        r_qq = send_qq_onebot(
+            QQOneBotConfig(
+                enabled=True,
+                api_base="http://127.0.0.1:3001",
+                access_token="tok",
+                target_type="private",
+                target_id="123456",
+            ),
+            ev,
+            client,
+        )
+        assert r_qq.ok
+
+    assert len(captured) == 8
+    # Verify Bark used critical level & volume
+    assert captured[0][2]["level"] == "critical"
+    assert captured[0][2]["volume"] == 10
+    # Verify Feishu included HMAC signature
+    assert "sign" in captured[4][2] and "timestamp" in captured[4][2]
+    # Verify DingTalk appended timestamp & sign query params
+    assert "timestamp=" in captured[5][0] and "sign=" in captured[5][0]
+    # Verify QQ OneBot sent bearer auth header
+    assert captured[7][1].get("authorization") == "Bearer tok"
+
+
+def test_gui_offscreen_smoke(tmp_path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.config import load_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(log_dir=str(tmp_path))
+    cfg.audio.enabled = False
+    controller = SentinelController(config=cfg, config_path=tmp_path / "config.json")
+    win = MainWindow(controller)
+    try:
+        assert win.tabs.count() == 5
+        assert controller.config.minimize_to_tray is False
+        assert win.chk_min_tray.isChecked() is False
+        assert win.starmap_view._hud_threats_expanded is False
+        win.btn_hide_hud.setChecked(True)
+        assert win.starmap_view._hud_hidden_all is True
+        win.btn_hide_hud.setChecked(False)
+        assert win.starmap_view._hud_hidden_all is False
+        # Simulate an alert through controller into table
+        controller.trigger_simulated_alert(critical=False)
+        app.processEvents()
+        assert win.alert_table.rowCount() >= 1
+    finally:
+        win.close()
+        assert not controller.is_running
+        controller.shutdown()
+
+
+def test_tactical_starmap_threats_routes_and_render(tmp_path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from datetime import datetime
+
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.models import CharacterLocation
+    from eve_sentinel.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(log_dir=str(tmp_path))
+    cfg.audio.enabled = False
+    controller = SentinelController(config=cfg, config_path=tmp_path / "config.json")
+    win = MainWindow(controller)
+    try:
+        sm = controller.starmap
+        tdp, ojt = sm.resolve_name("TDP-T3"), sm.resolve_name("OJT-J3")
+        assert sm.shortest_path(tdp.system_id, ojt.system_id) == [tdp.system_id, ojt.system_id]
+        assert sm.search_systems("吉他")[0].name == "Jita"
+
+        loc = CharacterLocation("MainPilot", "1001", "TDP-T3", datetime.now())
+        controller.alert_engine.record_location(loc, is_initial=True)
+        controller.locations_updated.emit([loc])
+        app.processEvents()
+
+        view = win.starmap_view
+        assert view.own_system_ids() == [tdp.system_id]
+        assert tdp.system_id in view._world_pos
+
+        # Simulated intel picks a real system exactly 2 jumps away and draws a 3-node route
+        controller.trigger_simulated_alert(critical=False)
+        app.processEvents()
+        threats = view.active_threats()
+        assert len(threats) == 1
+        assert threats[0].jumps == 2 and len(threats[0].route) == 3
+        assert threats[0].ships == ["短剑级"] and threats[0].count == 3
+
+        # Clear message turns marker into cleared state (no longer active)
+        from eve_sentinel.models import AlertEvent, AlertSeverity, AlertSource
+        view.add_alert(AlertEvent(
+            severity=AlertSeverity.INFO, source=AlertSource.INTEL_LOG, title="clr",
+            message="", system_name=threats[0].system_name, is_clear=True,
+        ))
+        assert view.active_threats() == []
+
+        # Critical local alert + active 2-jump intel route + selected system card, then offscreen render
+        assert len(sm.list_layout_regions()) >= 60
+        assert view.mode == "smt"
+        controller.trigger_simulated_alert(critical=False)
+        controller.trigger_simulated_alert(critical=True)
+        assert view.focus_system("Jita") and view._manual_focus_id is not None
+        assert view.active_region_id == sm.resolve_name("Jita").region_id
+        view.focus_self()
+        assert view.active_region_id == tdp.region_id
+        view._selected_id = ojt.system_id
+        win.resize(1280, 820)
+        win.show()
+        app.processEvents()
+        # Verify focus_self truly centers own system (TDP-T3) in the viewport, not region midpoint
+        tdp_sp = view._screen_pos(tdp.system_id)
+        map_center = view._map_rect().center()
+        assert tdp_sp is not None
+        assert abs(tdp_sp.x() - map_center.x()) < 2.0
+        assert abs(tdp_sp.y() - map_center.y()) < 2.0
+        assert view._zoom >= 1.5
+        pix = win.grab()
+        assert not pix.isNull() and pix.width() > 0
+        out = os.environ.get("EVE_SENTINEL_SCREENSHOT")
+        if out:
+            pix.save(out)
+
+        # Verify switching to original local mode and back works cleanly
+        win._switch_map_mode("local")
+        app.processEvents()
+        assert view.mode == "local"
+        assert not win.combo_region.isVisible()
+        assert win.spin_map_range.isVisible()
+        win._switch_map_mode("smt")
+        app.processEvents()
+        assert view.mode == "smt"
+        assert win.combo_region.isVisible()
+        # Verify multi-character focus selector switches regions & centers on chosen pilot
+        from datetime import timedelta
+        now = datetime.now()
+        jita = sm.resolve_name("Jita")
+        loc_main = CharacterLocation("MainPilot", "1001", "TDP-T3", now - timedelta(seconds=30))
+        loc_alt = CharacterLocation("alww2444", "1002", "Jita", now)
+        controller.locations_updated.emit([loc_main, loc_alt])
+        app.processEvents()
+        # Auto-follow picks most recently updated character (alww2444 @ Jita -> The Forge)
+        assert view.active_region_id == jita.region_id
+        # Switch explicitly via toolbar combo to MainPilot @ TDP-T3 -> switches back to Perrigen Falls
+        idx_main = win.combo_focus_char.findData("MainPilot")
+        assert idx_main > 0
+        win.combo_focus_char.setCurrentIndex(idx_main)
+        app.processEvents()
+        assert view.active_region_id == tdp.region_id
+        assert view.primary_system_id() == tdp.system_id
+    finally:
+        win._really_quit = True
+        win.close()
+        controller.shutdown()
+
+
+def test_guard_mode_gates_mobile_push_notifications(tmp_path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.config import load_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(log_dir=str(tmp_path))
+    cfg.audio.enabled = False
+    cfg.notifiers.bark = BarkConfig(enabled=True, device_key="TESTKEY")
+    controller = SentinelController(config=cfg, config_path=tmp_path / "config.json")
+
+    dispatched: list[AlertEvent] = []
+    controller.dispatcher.dispatch = dispatched.append  # type: ignore[method-assign]
+
+    win = MainWindow(controller)
+    try:
+        # Default: guard mode is OFF (at computer) -> desktop UI receives alert, mobile push is blocked
+        assert controller.is_guard_mode is False
+        assert win.btn_guard.isChecked() is False
+        controller.trigger_simulated_alert(critical=True)
+        app.processEvents()
+        assert win.alert_table.rowCount() == 1
+        assert len(dispatched) == 0
+
+        # Toggle guard mode ON via console button -> mobile push is now allowed
+        win.btn_guard.setChecked(True)
+        app.processEvents()
+        assert controller.is_guard_mode is True
+        assert win.act_tray_guard.isChecked() is True
+        assert win.btn_guard.property("accent") == "guard"
+
+        controller.trigger_simulated_alert(critical=False)
+        app.processEvents()
+        assert win.alert_table.rowCount() == 2
+        assert len(dispatched) == 1
+
+        out = os.environ.get("EVE_SENTINEL_GUARD_SCREENSHOT")
+        if out:
+            win.resize(1280, 820)
+            win.show()
+            app.processEvents()
+            win.grab().save(out)
+
+        # Toggle guard mode OFF again -> blocks mobile push again
+        win.btn_guard.setChecked(False)
+        app.processEvents()
+        assert controller.is_guard_mode is False
+        controller.trigger_simulated_alert(critical=True)
+        app.processEvents()
+        assert len(dispatched) == 1
+    finally:
+        win._really_quit = True
+        win.close()
+        controller.shutdown()
+
+
+def test_window_capture_mode_switching_and_crop(tmp_path, monkeypatch) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import cv2
+    import numpy as np
+    from PySide6.QtWidgets import QApplication
+
+    import eve_sentinel.core.local_vision as lv_mod
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.core.window_capture import (
+        WindowInfo,
+        crop_window_region,
+        extract_eve_character_from_title,
+    )
+    from eve_sentinel.models import LocalWatchZone, RectRegion
+    from eve_sentinel.ui.main_window import MainWindow
+
+    # 1. Config persistence & helper checks
+    z_legacy = LocalWatchZone.from_dict({"name": "OldZone"})
+    assert z_legacy.capture_mode == "desktop" and z_legacy.window_title == ""
+
+    z_win = LocalWatchZone(
+        name="主号窗口",
+        capture_mode="window",
+        window_title="EVE - MainPilot",
+        member_list_region=RectRegion(left=40, top=60, width=180, height=80),
+    )
+    z_round = LocalWatchZone.from_dict(z_win.to_dict())
+    assert z_round.capture_mode == "window" and z_round.window_title == "EVE - MainPilot"
+    assert extract_eve_character_from_title("EVE - MainPilot") == "MainPilot"
+
+    # 2. Synthetic window frame -> window-relative crop -> LocalVisionMonitor analysis
+    win_img = np.full((240, 320, 3), (18, 16, 15), dtype=np.uint8)
+    # Put 1 friendly + 1 red hostile inside (40..220, 60..140)
+    cv2.rectangle(win_img, (48, 72), (58, 82), (220, 120, 20), -1)
+    cv2.putText(win_img, "Ally", (66, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 215, 215), 1)
+    cv2.rectangle(win_img, (48, 102), (58, 112), (25, 25, 225), -1)
+    cv2.putText(win_img, "Hostile", (66, 112), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 215, 215), 1)
+
+    cropped = crop_window_region(win_img, z_win.member_list_region)
+    assert cropped is not None and cropped.shape == (80, 180, 3)
+
+    monkeypatch.setattr(
+        lv_mod,
+        "find_window_by_title",
+        lambda title, fallback_char="": WindowInfo(hwnd=12345, title="EVE - MainPilot", width=320, height=240),
+    )
+    monkeypatch.setattr(lv_mod, "capture_window_bgr", lambda hwnd: (win_img, ""))
+
+    monitor = lv_mod.LocalVisionMonitor(get_zones=lambda: [z_win], on_snapshot=lambda z, s: None)
+    snap, prev_img, _ = monitor.inspect_zone_once(z_win)
+    assert snap.error == ""
+    assert snap.red_rows == 1 and snap.friendly_rows == 1
+    assert prev_img is not None
+
+    # 3. UI switching between desktop & window capture modes
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(log_dir=str(tmp_path), local_zones=[LocalWatchZone(name="ZoneA")])
+    cfg.audio.enabled = False
+    controller = SentinelController(config=cfg, config_path=tmp_path / "config.json")
+    win = MainWindow(controller)
+    try:
+        tab = win.vision_tab
+        win.tabs.setCurrentWidget(tab)
+        win.show()
+        app.processEvents()
+
+        assert tab.combo_capture_mode.currentData() == "desktop"
+        assert not tab.window_row_widget.isVisible()
+
+        tab.combo_capture_mode.setCurrentIndex(1)  # switch to window mode
+        app.processEvents()
+        assert tab.window_row_widget.isVisible()
+        tab.edit_char.clear()
+        tab.combo_window.setEditText("EVE - MainPilot")
+        app.processEvents()
+        assert tab.edit_char.text() == "MainPilot"
+        zones = tab.get_zones()
+        assert zones[0].capture_mode == "window"
+        assert zones[0].window_title == "EVE - MainPilot"
+
+        # Switch back to desktop mode
+        tab.combo_capture_mode.setCurrentIndex(0)
+        app.processEvents()
+        assert not tab.window_row_widget.isVisible()
+        assert tab.get_zones()[0].capture_mode == "desktop"
+    finally:
+        win._really_quit = True
+        win.close()
+        controller.shutdown()
+
+
+def test_general_default_settings_tab_persistence_and_effects(tmp_path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.config import load_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg_file = tmp_path / "config.json"
+    cfg = AppConfig(
+        log_dir=str(tmp_path),
+        minimize_to_tray=False,
+        auto_start_monitoring=False,
+        default_guard_mode=True,
+        default_map_mode="local",
+        default_map_zoom=2.2,
+        default_map_jump_range=7,
+        threat_ttl_minutes=10,
+        default_capture_mode="window",
+        default_self_neutral_offset=2,
+        default_confirm_frames=4,
+    )
+    cfg.audio.enabled = False
+    controller = SentinelController(config=cfg, config_path=cfg_file)
+    win = MainWindow(controller)
+    try:
+        # Startup defaults applied cleanly
+        assert controller.is_running is False
+        assert controller.is_guard_mode is True
+        assert win.starmap_view.mode == "local"
+        assert win.starmap_view.focus_zoom == 2.2
+        assert win.spin_map_range.value() == 7
+        assert win.spin_threat_ttl.value() == 10
+
+        # Newly created Local watch zone inherits defaults from General Settings
+        win.vision_tab._add_zone()
+        zones = win.vision_tab.get_zones()
+        assert len(zones) == 1
+        assert zones[0].capture_mode == "window"
+        assert zones[0].self_neutral_offset == 2
+        assert zones[0].confirm_frames == 4
+
+        # Modify in UI, save to isolated tmp config, and verify reload
+        win.chk_min_tray.setChecked(True)
+        win.spin_def_zoom.setValue(2.5)
+        win.combo_ui_theme.setCurrentIndex(win.combo_ui_theme.findData("glass"))
+        win.spin_ui_font_size.setValue(14)
+        app.processEvents()
+        assert win.starmap_view._ui_theme == "glass"
+        assert win.starmap_view._ui_font_size == 14
+        win._save_all_settings()
+        reloaded = load_config(path=cfg_file)
+        assert reloaded.minimize_to_tray is True
+        assert reloaded.default_map_zoom == 2.5
+        assert reloaded.ui_theme == "glass"
+        assert reloaded.ui_font_size == 14
+        assert reloaded.default_capture_mode == "window"
+
+        # Reset button restores recommended defaults (minimize_to_tray=False, zoom=1.85, modern)
+        win._reset_general_defaults()
+        assert win.chk_min_tray.isChecked() is False
+        assert win.spin_def_zoom.value() == 1.85
+        assert win.combo_ui_theme.currentData() == "modern"
+    finally:
+        win._really_quit = True
+        win.close()
+        controller.shutdown()
+
+
+def test_starmap_idle_timer_and_static_cache() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.core.starmap import StarMap
+    from eve_sentinel.ui.starmap_widget import TacticalStarmapWidget
+
+    app = QApplication.instance() or QApplication([])
+    sm = StarMap.load()
+    view = TacticalStarmapWidget(sm)
+    view.set_mode("smt")
+    try:
+        view.resize(960, 600)
+        view.show()
+        app.processEvents()
+
+        # When idle with no threats, animation timer must stay stopped (0 FPS)
+        assert not view._anim_timer.isActive()
+
+        # First paint populates static SMT layer cache; consecutive paint reuses same pixmap
+        view.grab()
+        assert view._static_smt_cache is not None
+        first_cache = view._static_smt_cache
+        view.grab()
+        assert view._static_smt_cache is first_cache
+
+        # Adding a fresh threat starts adaptive 120ms pulse timer; hiding pauses it
+        ev = AlertEvent(
+            severity=AlertSeverity.HIGH,
+            source=AlertSource.INTEL_LOG,
+            title="[TMD Intel] 1跳 · OJT-J3",
+            message="OJT-J3 Sabre",
+            system_name="OJT-J3",
+            jumps=1,
+        )
+        view.add_alert(ev)
+        assert view._anim_timer.isActive()
+        assert view._anim_timer.interval() == 33
+
+        view.hide()
+        app.processEvents()
+        assert not view._anim_timer.isActive()
+
+        view.clear_threats()
+        view.show()
+        app.processEvents()
+        assert not view._anim_timer.isActive()
+    finally:
+        view.close()
+
+
+def test_system_name_chinese_default_and_toggle(tmp_path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.config import load_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg_file = tmp_path / "config.json"
+    cfg = AppConfig(log_dir=str(tmp_path), auto_start_monitoring=False)
+    cfg.audio.enabled = False
+    controller = SentinelController(config=cfg, config_path=cfg_file)
+
+    # Official CCP Chinese translations loaded
+    jita = controller.starmap.resolve_name("Jita")
+    assert jita is not None
+    assert jita.display_name("zh") == "吉他"
+    assert jita.display_name("en") == "Jita"
+    assert jita.display_region("zh") == "伏尔戈"
+    assert jita.display_region("en") == "The Forge"
+    assert controller.starmap.resolve_name("吉他") == jita
+
+    win = MainWindow(controller)
+    try:
+        # Default is Chinese
+        assert win.starmap_view.name_lang == "zh"
+        assert "中文" in win.btn_name_lang.text()
+        assert win.combo_name_lang.currentData() == "zh"
+        forge_idx = win.combo_region.findData(jita.region_id)
+        assert forge_idx >= 0
+        assert win.combo_region.itemText(forge_idx) == "伏尔戈"
+
+        # Alert table formats system name in Chinese by default
+        ev = AlertEvent(
+            severity=AlertSeverity.HIGH,
+            source=AlertSource.INTEL_LOG,
+            title="[Test] 1跳 · 吉他",
+            message="Jita +3",
+            system_name="Jita",
+            jumps=1,
+        )
+        win._on_alert_received(ev)
+        app.processEvents()
+        assert win.alert_table.item(0, 3).text() == "吉他 (1跳)"
+
+        # Click toolbar toggle -> switches to English everywhere and persists
+        win.btn_name_lang.click()
+        app.processEvents()
+        assert win.starmap_view.name_lang == "en"
+        assert "EN" in win.btn_name_lang.text()
+        assert win.combo_name_lang.currentData() == "en"
+        assert win.combo_region.itemText(win.combo_region.findData(jita.region_id)) == "The Forge"
+        assert win.alert_table.item(0, 3).text() == "Jita (1跳)"
+        assert load_config(path=cfg_file).system_name_lang == "en"
+
+        # Click again -> switches back to Chinese
+        win.btn_name_lang.click()
+        app.processEvents()
+        assert win.starmap_view.name_lang == "zh"
+        assert win.alert_table.item(0, 3).text() == "吉他 (1跳)"
+        assert load_config(path=cfg_file).system_name_lang == "zh"
+    finally:
+        win._really_quit = True
+        win.close()
+        controller.shutdown()
+
+
+def test_notifier_survives_windows_bare_ipv6_no_proxy(monkeypatch) -> None:
+    """Regression: Windows Clash/proxy sets NO_PROXY containing bare `::1` which crashed httpx.Client."""
+    from eve_sentinel.config import NotifiersConfig
+    from eve_sentinel.notifiers.providers import _build_http_client, dispatch_single_provider
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
+
+    client, using_proxy = _build_http_client(timeout=5.0, use_proxy=True)
+    client.close()
+    assert using_proxy is True
+
+    # Missing key returns a clean NotifyResult instead of crashing inside httpx.Client()
+    ev = AlertEvent(severity=AlertSeverity.HIGH, source=AlertSource.SYSTEM, title="t", message="m")
+    res = dispatch_single_provider("bark", NotifiersConfig(bark=BarkConfig(enabled=True, device_key="")), ev)
+    assert res.ok is False
+    assert "Device Key" in res.detail
+
+
+def test_ntfy_android_provider_position_and_taskbar_icon(tmp_path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QGroupBox
+    from eve_sentinel.app import _set_windows_app_id
+    from eve_sentinel.config import NtfyConfig, load_config, save_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.notifiers.providers import send_ntfy
+    from eve_sentinel.ui.main_window import MainWindow, create_sentinel_icon
+
+    # 1. Verify ntfy HTTP payload & auth headers
+    captured: list[tuple[str, dict, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((str(request.url), dict(request.headers), json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json={"id": "abc"})
+
+    ev = _sample_event(AlertSeverity.CRITICAL)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = send_ntfy(
+            NtfyConfig(enabled=True, server_url="https://ntfy.sh", topic="eve-test-room", token="tk_secret", priority_critical=5),
+            ev,
+            client,
+        )
+        assert res.ok is True
+    assert len(captured) == 1
+    url, hdrs, body = captured[0]
+    assert url == "https://ntfy.sh"
+    assert hdrs.get("authorization") == "Bearer tk_secret"
+    assert body["topic"] == "eve-test-room"
+    assert body["priority"] == 5
+    assert "rotating_light" in body["tags"]
+
+    # 2. Verify Windows AppUserModelID helper + multi-resolution taskbar icon
+    _set_windows_app_id()
+    app = QApplication.instance() or QApplication([])
+    icon = create_sentinel_icon()
+    sizes = {(s.width(), s.height()) for s in icon.availableSizes()}
+    assert (16, 16) in sizes and (32, 32) in sizes and (48, 48) in sizes and (256, 256) in sizes
+
+    # 3. Verify ntfy card is placed at position #2 (index 1, right below Bark) and persists cleanly
+    cfg_file = tmp_path / "config.json"
+    cfg = AppConfig(log_dir=str(tmp_path), auto_start_monitoring=False)
+    cfg.audio.enabled = False
+    controller = SentinelController(config=cfg, config_path=cfg_file)
+    win = MainWindow(controller)
+    try:
+        cards = win.notifiers_tab.findChildren(QGroupBox)
+        assert len(cards) >= 9
+        assert "Bark" in cards[0].title()
+        assert "ntfy" in cards[1].title()
+
+        win.notifiers_tab.ntfy_en.setChecked(True)
+        win.notifiers_tab.ntfy_topic.setText("my-eve-android")
+        win._save_all_settings()
+        reloaded = load_config(path=cfg_file)
+        assert reloaded.notifiers.ntfy.enabled is True
+        assert reloaded.notifiers.ntfy.topic == "my-eve-android"
+    finally:
+        win._really_quit = True
+        win.close()
+        controller.shutdown()

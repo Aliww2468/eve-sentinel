@@ -1,0 +1,358 @@
+"""Core unit tests for starmap, chatlog watcher, alert engine, and local vision."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+import time
+
+import cv2
+import numpy as np
+
+from eve_sentinel.config import AppConfig
+from eve_sentinel.core.alert_engine import AlertEngine
+from eve_sentinel.core.chatlog import (
+    ChatMessage,
+    ChatlogWatcher,
+    extract_local_system_from_line,
+    parse_chat_line,
+    parse_intel_message,
+)
+from eve_sentinel.core.local_vision import (
+    analyze_member_list_image,
+    extract_count_from_text,
+)
+from eve_sentinel.core.starmap import StarMap
+from eve_sentinel.models import (
+    AlertSeverity,
+    CharacterLocation,
+    LocalVisionSnapshot,
+    LocalWatchZone,
+)
+
+
+def test_starmap_jumps_and_extraction() -> None:
+    sm = StarMap.load()
+    assert sm.system_count > 8000
+
+    tdp = sm.resolve_name("TDP-T3*")
+    ojt = sm.resolve_name("OJT-J3*")
+    jita = sm.resolve_name("吉他")
+    assert tdp is not None and tdp.name == "TDP-T3"
+    assert ojt is not None and ojt.name == "OJT-J3"
+    assert jita is not None and jita.name == "Jita"
+    assert sm.shortest_jumps(tdp.system_id, ojt.system_id) == 1
+
+    # Systems at beginning or end, with trailing Chinese-client asterisk
+    assert [s.name for s in sm.extract_systems("TAL1-3*  Qing Ying")] == ["TAL1-3"]
+    assert [s.name for s in sm.extract_systems("Qing Ying  SR-10Z*")] == ["SR-10Z"]
+    assert [s.name for s in sm.extract_systems("clr")] == []
+
+    # Nearby prefix expansion (e.g. "TDP" -> "TDP-T3")
+    nearby = sm.systems_within_jumps([ojt.system_id], max_jumps=2)
+    expanded = sm.extract_systems("TDP +2 sabre", nearby_system_ids=nearby)
+    assert [s.name for s in expanded] == ["TDP-T3"]
+
+
+def test_chatlog_line_and_utf16_multibox_dedupe(tmp_path: Path) -> None:
+    line = "\ufeff[ 2026.12.17 05:02:48 ] EVE系统 > 频道更换为本地：TDP-T3*\r\n"
+    parsed = parse_chat_line(line)
+    assert parsed is not None
+    ts, speaker, text = parsed
+    assert ts == "2026.12.17 05:02:48"
+    assert speaker == "EVE系统"
+    assert extract_local_system_from_line(speaker, text) == "TDP-T3"
+
+    # English client local change
+    assert (
+        extract_local_system_from_line("EVE System", "Channel changed to Local : Jita")
+        == "Jita"
+    )
+
+    # Create 2 multibox client files for Local + Intel in UTF-16-LE
+    local_file = tmp_path / "本地_20261218_010000_1001.txt"
+    header_local = (
+        "        ---------------------------------------------------------------\r\n"
+        "          Channel ID: local\r\n"
+        "          Channel Name: 本地\r\n"
+        "          Listener: PilotAlpha\r\n"
+        "        ---------------------------------------------------------------\r\n"
+        "\ufeff[ 2026.12.18 01:00:05 ] EVE系统 > 频道更换为本地：TDP-T3*\r\n"
+    )
+    local_file.write_bytes(b"\xff\xfe" + header_local.encode("utf-16-le"))
+
+    intel_1 = tmp_path / "Alliance Intel_20261218_010000_1001.txt"
+    intel_2 = tmp_path / "Alliance Intel_20261218_010000_1002.txt"
+    header_intel = (
+        "        ---------------------------------------------------------------\r\n"
+        "          Channel Name: Alliance Intel\r\n"
+        "          Listener: PilotAlpha\r\n"
+        "        ---------------------------------------------------------------\r\n"
+    )
+    intel_1.write_bytes(b"\xff\xfe" + header_intel.encode("utf-16-le"))
+    intel_2.write_bytes(b"\xff\xfe" + header_intel.encode("utf-16-le"))
+
+    got_locs: list[CharacterLocation] = []
+    got_msgs: list[ChatMessage] = []
+    watcher = ChatlogWatcher(
+        log_dir=tmp_path,
+        intel_channels=["Alliance Intel"],
+        local_prefixes=["Local", "本地"],
+        on_intel_message=got_msgs.append,
+        on_location_update=got_locs.append,
+        poll_interval=0.1,
+        rescan_interval=0.5,
+    )
+    watcher.start()
+    try:
+        time.sleep(0.35)
+        assert any(loc.system_name == "TDP-T3" and loc.character_name == "PilotAlpha" for loc in got_locs)
+
+        # Append identical intel line to BOTH multibox files -> must be deduplicated to 1
+        new_line = "\ufeff[ 2026.12.18 01:05:00 ] ScoutOne > OJT-J3* +3 sabre\r\n".encode("utf-16-le")
+        with intel_1.open("ab") as f1, intel_2.open("ab") as f2:
+            f1.write(new_line)
+            f2.write(new_line)
+
+        time.sleep(0.35)
+        assert len(got_msgs) == 1
+        assert "OJT-J3*" in got_msgs[0].text
+    finally:
+        watcher.stop()
+
+
+def test_intel_parsing_motd_clear_kill_and_alert_grading() -> None:
+    sm = StarMap.load()
+    cfg = AppConfig(alert_jumps_high=3, alert_jumps_medium=6, cooldown_seconds=30)
+    engine = AlertEngine(cfg, sm)
+    engine.record_location(
+        CharacterLocation("MainPilot", "1001", "TDP-T3", datetime.now()),
+        is_initial=True,
+    )
+
+    # MOTD must be ignored even if it contains system names
+    motd_msg = ChatMessage(
+        "TMD Intel", "MainPilot", "1001", "2026.12.18 01:00:00", "Reporter",
+        "频道置顶信息：6-8QLA - daily clear", ""
+    )
+    assert parse_intel_message(motd_msg, sm).is_ignored is True
+    assert engine.evaluate_intel(motd_msg) is None
+
+    # 1 jump away -> HIGH
+    m1 = ChatMessage(
+        "TMD Intel", "MainPilot", "1001", "2026.12.18 01:01:00", "Scout",
+        "OJT-J3* +2 sabre", ""
+    )
+    ev1 = engine.evaluate_intel(m1)
+    assert ev1 is not None
+    assert ev1.severity == AlertSeverity.HIGH
+    assert ev1.jumps == 1
+    assert ev1.system_name == "OJT-J3"
+
+    # Same system within cooldown -> downgraded to INFO
+    ev1_dup = engine.evaluate_intel(m1)
+    assert ev1_dup is not None
+    assert ev1_dup.severity == AlertSeverity.INFO
+
+    # 0 jumps (same system) -> CRITICAL
+    m0 = ChatMessage(
+        "TMD Intel", "MainPilot", "1001", "2026.12.18 01:01:10", "Scout",
+        "TDP-T3* spike 15+", ""
+    )
+    ev0 = engine.evaluate_intel(m0)
+    assert ev0 is not None
+    assert ev0.severity == AlertSeverity.CRITICAL
+    assert ev0.jumps == 0
+
+    # Clear message -> INFO with is_clear=True
+    mc = ChatMessage(
+        "TMD Intel", "MainPilot", "1001", "2026.12.18 01:02:00", "Scout",
+        "OJT-J3* clr", ""
+    )
+    evc = engine.evaluate_intel(mc)
+    assert evc is not None
+    assert evc.is_clear is True
+    assert evc.severity == AlertSeverity.INFO
+
+    # Bare "clr" without repeating system name inherits same speaker's last reported system (TDP-T3)
+    mc_bare = ChatMessage(
+        "TMD Intel", "MainPilot", "1001", "2026.12.18 01:02:10", "Scout",
+        "clr", ""
+    )
+    evc_bare = engine.evaluate_intel(mc_bare)
+    assert evc_bare is not None
+    assert evc_bare.is_clear is True
+    assert evc_bare.system_name == "TDP-T3"
+
+
+def test_alliance_flexible_order_and_ship_extraction() -> None:
+    sm = StarMap.load()
+    cfg = AppConfig(alert_jumps_high=3, alert_jumps_medium=6, cooldown_seconds=0)
+    engine = AlertEngine(cfg, sm)
+    engine.record_location(
+        CharacterLocation("MainPilot", "1001", "OJT-J3", datetime.now()),
+        is_initial=True,
+    )
+
+    cases = [
+        # System first + quoted ship (even using Chinese closing quotes ”...“)
+        ('TDP-T3*  Luck Mlex ”短剑级“', "TDP-T3", ["短剑级"], None),
+        # System first + no ship
+        ("TDP-T3*  Luck Mlex", "TDP-T3", [], None),
+        # Pilot name first + system last (no ship)
+        ("Luck Mlex  TDP-T3*", "TDP-T3", [], None),
+        # Pilot name + ship + system last
+        ("Luck Mlex  短剑级*  TDP-T3*", "TDP-T3", ["短剑级"], None),
+        # Multiple pilots first + system last -> estimates 3 pilots
+        ("Legolas99  Lei Bi  Qing Ying  TDP-T3*", "TDP-T3", [], 3),
+        # Parenthesized ship + system
+        ("TDP-T3*  Lillian Aberosa (狞獾级)", "TDP-T3", ["狞獾级"], None),
+    ]
+    for raw_text, exp_sys, exp_ships, exp_count in cases:
+        msg = ChatMessage(
+            "TMD Intel", "MainPilot", "1001", "2026.12.18 02:00:00", "Scout", raw_text, ""
+        )
+        parsed = parse_intel_message(msg, sm)
+        assert not parsed.is_ignored, f"Should not ignore: {raw_text}"
+        assert [s.name for s in parsed.systems] == [exp_sys], f"System mismatch for: {raw_text}"
+        assert (parsed.ships or []) == exp_ships, f"Ship mismatch for: {raw_text}"
+        if exp_count is not None:
+            assert parsed.reported_count == exp_count
+
+        ev = engine.evaluate_intel(msg)
+        assert ev is not None
+        assert ev.severity == AlertSeverity.HIGH
+        assert ev.jumps == 1
+        for sh in exp_ships:
+            assert sh in ev.title
+            assert sh in ev.tts_text
+
+
+def test_local_vision_analysis_and_gate_grace() -> None:
+    # Build synthetic dark EVE Local list: 1 blue, 1 green, 1 white neutral, 1 red, 1 orange
+    img = np.full((120, 220, 3), (20, 18, 16), dtype=np.uint8)
+    cv2.rectangle(img, (8, 11), (18, 21), (220, 120, 20), -1)
+    cv2.putText(img, "AllyPilot", (26, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 215, 215), 1)
+    cv2.rectangle(img, (8, 33), (18, 43), (50, 195, 50), -1)
+    cv2.putText(img, "CorpMate", (26, 43), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 215, 215), 1)
+    cv2.putText(img, "NeutralGuy", (26, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+    cv2.rectangle(img, (8, 77), (18, 87), (25, 25, 220), -1)
+    cv2.putText(img, "RedHunter", (26, 87), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 215, 215), 1)
+    cv2.rectangle(img, (8, 99), (18, 109), (10, 130, 240), -1)
+    cv2.putText(img, "OrangeGuy", (26, 109), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 215, 215), 1)
+
+    res = analyze_member_list_image(img)
+    assert (res.red_rows, res.orange_rows, res.neutral_rows, res.friendly_rows) == (1, 1, 1, 2)
+
+    # Regression: red dot/space-bleed on the RIGHT side of a blue-standing friendly row
+    # must NOT misclassify the row as red!
+    img_bleed = np.full((50, 120, 3), (20, 18, 16), dtype=np.uint8)
+    cv2.rectangle(img_bleed, (4, 14), (16, 26), (220, 120, 20), -1)  # Blue friendly '+' on left
+    cv2.putText(img_bleed, "CIME TEMP", (22, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (215, 215, 215), 1)
+    cv2.circle(img_bleed, (108, 20), 5, (30, 30, 235), -1)  # Red dot bleeding through on far right
+    res_bleed = analyze_member_list_image(img_bleed)
+    assert (res_bleed.red_rows, res_bleed.orange_rows, res_bleed.friendly_rows) == (0, 0, 1)
+
+    assert extract_count_from_text("本地 (12)") == 12
+    assert extract_count_from_text("本地（5）") == 5
+    assert extract_count_from_text("Local (108)") == 108
+
+    # Test self_neutral_offset (default 1 = own character without standing icon),
+    # consecutive confirmation frames & gate-jump grace period
+    sm = StarMap.load()
+    cfg = AppConfig(gate_jump_grace_seconds=5, cooldown_seconds=30)
+    engine = AlertEngine(cfg, sm)
+    zone = LocalWatchZone(
+        name="MainLocal", character_name="MainPilot", confirm_frames=2, self_neutral_offset=1
+    )
+
+    # 1 unbadged row = self only -> must NOT trigger neutral alert
+    snap_self_only = LocalVisionSnapshot(zone_id=zone.id, zone_name=zone.name, neutral_rows=1, friendly_rows=6)
+    assert engine.evaluate_local_vision(zone, snap_self_only) is None
+    assert engine.evaluate_local_vision(zone, snap_self_only) is None
+
+    # 2 unbadged rows = self + 1 external neutral -> triggers on frame 2/2 with neutral_count=1
+    snap = LocalVisionSnapshot(zone_id=zone.id, zone_name=zone.name, neutral_rows=2, friendly_rows=6)
+    assert engine.evaluate_local_vision(zone, snap) is None  # frame 1/2
+    ev = engine.evaluate_local_vision(zone, snap)            # frame 2/2 -> triggers!
+    assert ev is not None
+    assert ev.severity == AlertSeverity.CRITICAL
+    assert ev.neutral_count == 1
+
+    # Simulate gate jump -> suppressed during grace window
+    engine.record_location(CharacterLocation("MainPilot", "1", "TDP-T3", datetime.now()), is_initial=True)
+    engine.record_location(CharacterLocation("MainPilot", "1", "OJT-J3", datetime.now()), is_initial=False)
+    snap2 = LocalVisionSnapshot(
+        zone_id=zone.id, zone_name=zone.name, red_rows=2, header_count=5, previous_header_count=3, count_increased=True
+    )
+    assert engine.evaluate_local_vision(zone, snap2) is None
+
+
+def test_header_signature_invariance_and_ocr_cache() -> None:
+    from eve_sentinel.core.local_vision import HeaderCountOCR, compute_header_signature
+
+    def make_hdr(text: str, bg: int) -> np.ndarray:
+        img = np.full((34, 150, 3), bg, dtype=np.uint8)
+        cv2.circle(img, (18, 17), 5, (190, 190, 190), -1)
+        cv2.putText(img, text, (34, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (215, 215, 215), 2, cv2.LINE_AA)
+        return img
+
+    # Background brightness shift (simulating moving space behind semi-transparent UI) keeps signature stable
+    sig_dark, _ = compute_header_signature(make_hdr("20", 18))
+    sig_bright, _ = compute_header_signature(make_hdr("20", 52))
+    assert sig_dark == sig_bright
+
+    # Visually similar numbers must NOT collide
+    sigs = {compute_header_signature(make_hdr(str(v), 24))[0] for v in (1, 11, 18, 19, 30, 38)}
+    assert len(sigs) == 6
+
+    # Adjacent CJK/icon digit extraction fallback
+    assert extract_count_from_text("人数18") == 18
+    assert extract_count_from_text("毒34") == 34
+
+    # HeaderCountOCR caches by binary signature so background shift triggers 0 OCR inference
+    ocr = HeaderCountOCR()
+    c1, _ = ocr.read_count(make_hdr("24", 20))
+    assert c1 == 24
+    calls = {"n": 0}
+    orig_run = ocr._run_rec_only
+
+    def spy_run(img):
+        calls["n"] += 1
+        return orig_run(img)
+
+    ocr._run_rec_only = spy_run  # type: ignore[method-assign]
+    c2, _ = ocr.read_count(make_hdr("24", 48))
+    assert c2 == 24
+    assert calls["n"] == 0
+
+
+def test_chatlog_watcher_dir_mtime_optimization_detects_new_files(tmp_path) -> None:
+    received = []
+    watcher = ChatlogWatcher(
+        log_dir=tmp_path,
+        intel_channels=["TMD Intel"],
+        local_prefixes=["Local", "本地"],
+        on_intel_message=received.append,
+        on_location_update=lambda _loc: None,
+        backfill_minutes=0,
+    )
+    watcher._scan_files(initial=True, seek_new_intel_to_end=True)
+    # Steady scan with unchanged dir mtime is a no-op
+    watcher._scan_files(initial=False, seek_new_intel_to_end=False)
+    assert len(received) == 0
+
+    # Creating a new intel file updates dir mtime -> immediately discovered and read
+    f_intel = tmp_path / "TMD Intel_20261218_120000_1001.txt"
+    header = (
+        "---------------------------------------------------------------\n"
+        "  Channel Name:      TMD Intel\n"
+        "  Listener:          MainPilot\n"
+        "---------------------------------------------------------------\n"
+        "\ufeff[ 2026.12.18 12:00:05 ] Scout > TDP-T3* Sabre\n"
+    )
+    f_intel.write_text(header, encoding="utf-16")
+    watcher._scan_files(initial=False, seek_new_intel_to_end=False)
+    watcher._poll_tracked_files()
+    assert len(received) == 1
+    assert "TDP-T3" in received[0].text

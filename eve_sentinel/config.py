@@ -1,0 +1,327 @@
+"""Application configuration persistence for EVE-Sentinel."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+from pathlib import Path
+from typing import Any
+
+from .models import LocalWatchZone
+
+
+def default_eve_chatlog_dir() -> str:
+    """Detect the default Windows EVE Online Chatlogs directory."""
+    home = Path.home()
+    candidates = [
+        home / "Documents" / "EVE" / "logs" / "Chatlogs",
+        home / "OneDrive" / "Documents" / "EVE" / "logs" / "Chatlogs",
+    ]
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return str(candidates[0])
+
+
+@dataclass
+class AudioConfig:
+    enabled: bool = True
+    sound_enabled: bool = True
+    tts_enabled: bool = True
+    tts_rate: int = 1
+    tts_volume: int = 92
+    speak_medium: bool = False
+    custom_critical_wav: str = ""
+    custom_high_wav: str = ""
+
+
+@dataclass
+class BarkConfig:
+    enabled: bool = False
+    server_url: str = "https://api.day.app"
+    device_key: str = ""
+    sound: str = "alarm"
+    group: str = "EVE Sentinel"
+    level_critical: str = "critical"
+    level_high: str = "timeSensitive"
+    volume: int = 10
+    min_severity: str = "high"
+
+
+@dataclass
+class NtfyConfig:
+    enabled: bool = False
+    server_url: str = "https://ntfy.sh"
+    topic: str = ""
+    token: str = ""
+    priority_critical: int = 5  # 5=max/urgent (ring+vibrate on Android)
+    priority_high: int = 4      # 4=high
+    min_severity: str = "high"
+
+
+@dataclass
+class DiscordConfig:
+    enabled: bool = False
+    webhook_url: str = ""
+    mention: str = ""
+    min_severity: str = "high"
+
+
+@dataclass
+class TelegramConfig:
+    enabled: bool = False
+    bot_token: str = ""
+    chat_id: str = ""
+    api_base: str = "https://api.telegram.org"
+    min_severity: str = "high"
+
+
+@dataclass
+class PushPlusConfig:
+    enabled: bool = False
+    token: str = ""
+    topic: str = ""
+    channel: str = "wechat"
+    min_severity: str = "high"
+
+
+@dataclass
+class FeishuConfig:
+    enabled: bool = False
+    webhook_url: str = ""
+    secret: str = ""
+    min_severity: str = "high"
+
+
+@dataclass
+class DingTalkConfig:
+    enabled: bool = False
+    webhook_url: str = ""
+    secret: str = ""
+    min_severity: str = "high"
+
+
+@dataclass
+class WeComConfig:
+    enabled: bool = False
+    webhook_url: str = ""
+    min_severity: str = "high"
+
+
+@dataclass
+class QQOneBotConfig:
+    enabled: bool = False
+    api_base: str = "http://127.0.0.1:3001"
+    access_token: str = ""
+    target_type: str = "private"  # "private" or "group"
+    target_id: str = ""
+    min_severity: str = "high"
+
+
+@dataclass
+class NotifiersConfig:
+    bark: BarkConfig = field(default_factory=BarkConfig)
+    ntfy: NtfyConfig = field(default_factory=NtfyConfig)
+    discord: DiscordConfig = field(default_factory=DiscordConfig)
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    pushplus: PushPlusConfig = field(default_factory=PushPlusConfig)
+    feishu: FeishuConfig = field(default_factory=FeishuConfig)
+    dingtalk: DingTalkConfig = field(default_factory=DingTalkConfig)
+    wecom: WeComConfig = field(default_factory=WeComConfig)
+    qq_onebot: QQOneBotConfig = field(default_factory=QQOneBotConfig)
+
+
+@dataclass
+class AppConfig:
+    log_dir: str = field(default_factory=default_eve_chatlog_dir)
+    intel_channels: list[str] = field(default_factory=list)
+    local_channel_prefixes: list[str] = field(
+        default_factory=lambda: ["Local", "本地"]
+    )
+    alert_jumps_high: int = 3
+    alert_jumps_medium: int = 6
+    alert_without_location: bool = True
+    alert_on_clear: bool = False
+    alert_on_kill: bool = False
+    minimize_to_tray: bool = False
+    auto_start_monitoring: bool = True
+    default_guard_mode: bool = False
+    show_tray_toast: bool = True
+    default_map_mode: str = "smt"          # "smt" or "local"
+    system_name_lang: str = "zh"           # "zh" (Chinese priority, default) or "en" (English)
+    default_map_zoom: float = 1.85         # 1.0 .. 3.0
+    default_map_jump_range: int = 5        # 1 .. 12
+    threat_ttl_minutes: int = 5            # 1 .. 60
+    default_region_id: int = 10000066      # Perrigen Falls fallback when no char located
+    show_hud_status: bool = True
+    show_hud_threats: bool = False
+    ui_theme: str = "modern"               # "modern" | "glass" | "photon"
+    ui_font_family: str = "Microsoft YaHei UI"
+    code_font_family: str = "Bahnschrift"
+    ui_font_size: int = 13
+    default_capture_mode: str = "desktop"  # "desktop" or "window" for newly added zones
+    default_self_neutral_offset: int = 1
+    default_confirm_frames: int = 2
+    cooldown_seconds: int = 30
+    gate_jump_grace_seconds: int = 4
+    vision_interval_ms: int = 650
+    ignored_keywords: list[str] = field(
+        default_factory=lambda: ["status?", "any intel", "intel?"]
+    )
+    whitelist_speakers: list[str] = field(default_factory=list)
+    local_zones: list[LocalWatchZone] = field(default_factory=list)
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    notifiers: NotifiersConfig = field(default_factory=NotifiersConfig)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "log_dir": self.log_dir,
+            "intel_channels": list(self.intel_channels),
+            "local_channel_prefixes": list(self.local_channel_prefixes),
+            "alert_jumps_high": self.alert_jumps_high,
+            "alert_jumps_medium": self.alert_jumps_medium,
+            "alert_without_location": self.alert_without_location,
+            "alert_on_clear": self.alert_on_clear,
+            "alert_on_kill": self.alert_on_kill,
+            "minimize_to_tray": self.minimize_to_tray,
+            "auto_start_monitoring": self.auto_start_monitoring,
+            "default_guard_mode": self.default_guard_mode,
+            "show_tray_toast": self.show_tray_toast,
+            "default_map_mode": self.default_map_mode,
+            "system_name_lang": self.system_name_lang,
+            "default_map_zoom": self.default_map_zoom,
+            "default_map_jump_range": self.default_map_jump_range,
+            "threat_ttl_minutes": self.threat_ttl_minutes,
+            "default_region_id": self.default_region_id,
+            "show_hud_status": self.show_hud_status,
+            "show_hud_threats": self.show_hud_threats,
+            "ui_theme": self.ui_theme,
+            "ui_font_family": self.ui_font_family,
+            "code_font_family": self.code_font_family,
+            "ui_font_size": self.ui_font_size,
+            "default_capture_mode": self.default_capture_mode,
+            "default_self_neutral_offset": self.default_self_neutral_offset,
+            "default_confirm_frames": self.default_confirm_frames,
+            "cooldown_seconds": self.cooldown_seconds,
+            "gate_jump_grace_seconds": self.gate_jump_grace_seconds,
+            "vision_interval_ms": self.vision_interval_ms,
+            "ignored_keywords": list(self.ignored_keywords),
+            "whitelist_speakers": list(self.whitelist_speakers),
+            "local_zones": [z.to_dict() for z in self.local_zones],
+            "audio": asdict(self.audio),
+            "notifiers": {
+                "bark": asdict(self.notifiers.bark),
+                "ntfy": asdict(self.notifiers.ntfy),
+                "discord": asdict(self.notifiers.discord),
+                "telegram": asdict(self.notifiers.telegram),
+                "pushplus": asdict(self.notifiers.pushplus),
+                "feishu": asdict(self.notifiers.feishu),
+                "dingtalk": asdict(self.notifiers.dingtalk),
+                "wecom": asdict(self.notifiers.wecom),
+                "qq_onebot": asdict(self.notifiers.qq_onebot),
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
+        audio_raw = data.get("audio") or {}
+        notifiers_raw = data.get("notifiers") or {}
+
+        def _load_dc(dc_cls, raw: dict[str, Any]):
+            valid = {k: v for k, v in (raw or {}).items() if k in dc_cls.__dataclass_fields__}
+            return dc_cls(**valid)
+
+        return cls(
+            log_dir=str(data.get("log_dir") or default_eve_chatlog_dir()),
+            intel_channels=list(data.get("intel_channels") or []),
+            local_channel_prefixes=list(
+                data.get("local_channel_prefixes") or ["Local", "本地"]
+            ),
+            alert_jumps_high=max(0, int(data.get("alert_jumps_high", 3))),
+            alert_jumps_medium=max(0, int(data.get("alert_jumps_medium", 6))),
+            alert_without_location=bool(data.get("alert_without_location", True)),
+            alert_on_clear=bool(data.get("alert_on_clear", False)),
+            alert_on_kill=bool(data.get("alert_on_kill", False)),
+            minimize_to_tray=bool(data.get("minimize_to_tray", False)),
+            auto_start_monitoring=bool(data.get("auto_start_monitoring", True)),
+            default_guard_mode=bool(data.get("default_guard_mode", False)),
+            show_tray_toast=bool(data.get("show_tray_toast", True)),
+            default_map_mode="local"
+            if str(data.get("default_map_mode") or "").lower() == "local"
+            else "smt",
+            system_name_lang="en"
+            if str(data.get("system_name_lang") or "zh").lower() == "en"
+            else "zh",
+            default_map_zoom=max(1.0, min(3.5, float(data.get("default_map_zoom", 1.85)))),
+            default_map_jump_range=max(1, min(12, int(data.get("default_map_jump_range", 5)))),
+            threat_ttl_minutes=max(1, min(60, int(data.get("threat_ttl_minutes", 5)))),
+            default_region_id=int(data.get("default_region_id", 10000066)),
+            show_hud_status=bool(data.get("show_hud_status", True)),
+            show_hud_threats=bool(data.get("show_hud_threats", False)),
+            ui_theme=str(data.get("ui_theme") or "modern")
+            if str(data.get("ui_theme") or "modern") in ("modern", "glass", "photon")
+            else "modern",
+            ui_font_family=str(data.get("ui_font_family") or "Microsoft YaHei UI"),
+            code_font_family=str(data.get("code_font_family") or "Bahnschrift"),
+            ui_font_size=max(11, min(18, int(data.get("ui_font_size", 13)))),
+            default_capture_mode="window"
+            if str(data.get("default_capture_mode") or "").lower() == "window"
+            else "desktop",
+            default_self_neutral_offset=max(0, min(5, int(data.get("default_self_neutral_offset", 1)))),
+            default_confirm_frames=max(1, min(6, int(data.get("default_confirm_frames", 2)))),
+            cooldown_seconds=max(0, int(data.get("cooldown_seconds", 30))),
+            gate_jump_grace_seconds=max(0, int(data.get("gate_jump_grace_seconds", 4))),
+            vision_interval_ms=max(200, int(data.get("vision_interval_ms", 650))),
+            ignored_keywords=list(
+                data.get("ignored_keywords") or ["status?", "any intel", "intel?"]
+            ),
+            whitelist_speakers=list(data.get("whitelist_speakers") or []),
+            local_zones=[
+                LocalWatchZone.from_dict(item)
+                for item in (data.get("local_zones") or [])
+                if isinstance(item, dict)
+            ],
+            audio=_load_dc(AudioConfig, audio_raw),
+            notifiers=NotifiersConfig(
+                bark=_load_dc(BarkConfig, notifiers_raw.get("bark") or {}),
+                ntfy=_load_dc(NtfyConfig, notifiers_raw.get("ntfy") or {}),
+                discord=_load_dc(DiscordConfig, notifiers_raw.get("discord") or {}),
+                telegram=_load_dc(TelegramConfig, notifiers_raw.get("telegram") or {}),
+                pushplus=_load_dc(PushPlusConfig, notifiers_raw.get("pushplus") or {}),
+                feishu=_load_dc(FeishuConfig, notifiers_raw.get("feishu") or {}),
+                dingtalk=_load_dc(DingTalkConfig, notifiers_raw.get("dingtalk") or {}),
+                wecom=_load_dc(WeComConfig, notifiers_raw.get("wecom") or {}),
+                qq_onebot=_load_dc(QQOneBotConfig, notifiers_raw.get("qq_onebot") or {}),
+            ),
+        )
+
+
+def get_project_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def get_config_path() -> Path:
+    return get_project_root() / "data" / "config.json"
+
+
+def load_config(path: Path | None = None) -> AppConfig:
+    cfg_path = path or get_config_path()
+    if not cfg_path.exists():
+        return AppConfig()
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return AppConfig.from_dict(raw)
+    except Exception:
+        pass
+    return AppConfig()
+
+
+def save_config(config: AppConfig, path: Path | None = None) -> Path:
+    cfg_path = path or get_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(config.to_dict(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return cfg_path
