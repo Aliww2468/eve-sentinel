@@ -12,6 +12,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Callable, Optional
 
 import httpx
@@ -202,64 +203,135 @@ def check_latest_release(
     )
 
 
+CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
+
+
+def _parse_total_from_headers(resp: httpx.Response, start_offset: int, is_partial: bool) -> int:
+    cr = resp.headers.get("Content-Range") or ""
+    m = CONTENT_RANGE_RE.search(cr)
+    if m and m.group(3).isdigit():
+        return int(m.group(3))
+    cl = int(resp.headers.get("Content-Length") or 0)
+    if cl > 0:
+        return (start_offset + cl) if is_partial else cl
+    return 0
+
+
 def download_release_asset(
     url: str,
     filename: str,
     on_progress: Optional[Callable[[int, int], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     timeout: float = 30.0,
+    expected_size: int = 0,
+    on_status: Optional[Callable[[str], None]] = None,
+    max_retries: int = 8,
+    retry_delay: float = 1.5,
 ) -> Path:
-    """Download a release installer into `%TEMP%\\EVE-Sentinel-Update` with progress & cancel support."""
+    """Download a release installer with automatic HTTP Range resume & retries on mid-stream drops."""
     safe_name = Path(filename or "EVE-Sentinel-Setup.exe").name
     out_dir = Path(tempfile.gettempdir()) / "EVE-Sentinel-Update"
     out_dir.mkdir(parents=True, exist_ok=True)
     dest = out_dir / safe_name
     part = out_dir / f"{safe_name}.part"
 
-    def _stream_with_client(client: httpx.Client) -> None:
-        headers = {"User-Agent": "EVE-Sentinel-Updater/1.0"}
-        with client.stream("GET", url, headers=headers) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("Content-Length") or 0)
-            downloaded = 0
-            with part.open("wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise RuntimeError("用户取消下载")
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if on_progress:
-                        on_progress(downloaded, total)
-            if downloaded <= 0:
-                raise RuntimeError("下载的安装包为空文件")
-
-    client, using_proxy = _build_http_client(timeout=timeout, use_proxy=True)
-    try:
+    # Drop corrupt oversized leftover .part if expected_size is known
+    if part.exists() and expected_size > 0 and part.stat().st_size > expected_size:
         try:
-            with client:
-                _stream_with_client(client)
-        except (httpx.ProxyError, httpx.ConnectError):
-            if not using_proxy:
-                raise
-            direct_client, _ = _build_http_client(timeout=timeout, use_proxy=False)
-            with direct_client:
-                _stream_with_client(direct_client)
-        if dest.exists():
-            try:
-                dest.unlink()
-            except OSError:
-                pass
-        part.replace(dest)
-        return dest
-    except Exception:
-        try:
-            if part.exists():
-                part.unlink()
+            part.unlink()
         except OSError:
             pass
-        raise
+
+    known_total = max(0, int(expected_size))
+    use_proxy = True
+    last_error: Optional[Exception] = None
+
+    for attempt in range(max(1, int(max_retries)) + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("用户取消下载")
+
+        offset = part.stat().st_size if part.exists() else 0
+        if known_total > 0 and offset == known_total:
+            break
+
+        headers = {"User-Agent": "EVE-Sentinel-Updater/1.0"}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
+
+        client, actually_proxied = _build_http_client(timeout=timeout, use_proxy=use_proxy)
+        try:
+            with client:
+                with client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code == 416:
+                        # Either already complete or stale partial file -> restart cleanly
+                        if known_total > 0 and offset >= known_total:
+                            break
+                        if part.exists():
+                            part.unlink(missing_ok=True)
+                        continue
+                    resp.raise_for_status()
+
+                    is_partial = resp.status_code == 206 and offset > 0
+                    resp_total = _parse_total_from_headers(resp, offset, is_partial)
+                    if resp_total > 0:
+                        known_total = resp_total
+
+                    mode = "ab" if is_partial else "wb"
+                    downloaded = offset if is_partial else 0
+                    if on_progress and downloaded > 0:
+                        on_progress(downloaded, known_total)
+
+                    with part.open(mode) as f:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise RuntimeError("用户取消下载")
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            if on_progress:
+                                on_progress(downloaded, known_total)
+
+            final_size = part.stat().st_size if part.exists() else 0
+            if final_size <= 0:
+                raise httpx.RemoteProtocolError("下载的安装包为空文件")
+            if known_total > 0 and final_size < known_total:
+                raise httpx.RemoteProtocolError(
+                    f"连接提前结束（已收 {final_size} / {known_total} 字节）"
+                )
+            break
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("用户取消下载") from exc
+            last_error = exc
+            # On proxy/connect error, flip to direct connection for next retry
+            if isinstance(exc, (httpx.ProxyError, httpx.ConnectError)) and actually_proxied:
+                use_proxy = False
+            if attempt >= max_retries:
+                raise RuntimeError(f"断点续传重试 {max_retries} 次后仍失败：{exc}") from exc
+            kept = part.stat().st_size if part.exists() else 0
+            if on_status:
+                kept_mb = kept / (1024 * 1024)
+                on_status(
+                    f"网络中断，已保留 {kept_mb:.1f} MB，正在第 {attempt + 1}/{max_retries} 次断点续传..."
+                )
+            if retry_delay > 0:
+                wait_end = time.monotonic() + retry_delay
+                while time.monotonic() < wait_end:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("用户取消下载") from exc
+                    time.sleep(min(0.1, max(0.0, wait_end - time.monotonic())))
+    else:
+        if last_error is not None:
+            raise last_error
+
+    if dest.exists():
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    part.replace(dest)
+    return dest
 
 
 def launch_installer_and_upgrade(installer_path: Path, silent: bool = True) -> None:

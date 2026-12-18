@@ -895,3 +895,88 @@ def test_github_announcement_feed_cache_unread_badge_and_dialog(monkeypatch, tmp
         win._really_quit = True
         win.close()
         ctrl.shutdown()
+
+
+
+def test_download_release_asset_resumes_after_mid_stream_disconnect(monkeypatch) -> None:
+    """Regression: mid-stream peer disconnect resumes via HTTP Range instead of failing from 0."""
+    import httpx
+    import eve_sentinel.core.updater as upd
+
+    full_payload = b"ABCD" * 2048  # 8192 bytes
+    split_at = 3000
+    seen_ranges: list[str] = []
+    calls = {"n": 0}
+
+    class _FakeStreamResp:
+        def __init__(self, status_code: int, headers: dict[str, str], chunks: list[bytes], fail_after: bool):
+            self.status_code = status_code
+            self.headers = headers
+            self._chunks = chunks
+            self._fail_after = fail_after
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def iter_bytes(self, chunk_size=65536):
+            for c in self._chunks:
+                yield c
+            if self._fail_after:
+                raise httpx.RemoteProtocolError(
+                    "peer closed connection without sending complete message body"
+                )
+
+    class _FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None):
+            calls["n"] += 1
+            rng = (headers or {}).get("Range", "")
+            seen_ranges.append(rng)
+            if calls["n"] == 1:
+                return _FakeStreamResp(
+                    200,
+                    {"Content-Length": str(len(full_payload))},
+                    [full_payload[:split_at]],
+                    fail_after=True,
+                )
+            assert rng == f"bytes={split_at}-"
+            rem = full_payload[split_at:]
+            return _FakeStreamResp(
+                206,
+                {
+                    "Content-Length": str(len(rem)),
+                    "Content-Range": f"bytes {split_at}-{len(full_payload) - 1}/{len(full_payload)}",
+                },
+                [rem],
+                fail_after=False,
+            )
+
+    monkeypatch.setattr(upd, "_build_http_client", lambda timeout=30.0, use_proxy=True: (_FakeClient(), False))
+
+    statuses: list[str] = []
+    dest = upd.download_release_asset(
+        "https://example.invalid/EVE-Sentinel-Setup-v1.1.0.exe",
+        "resume-test-setup.exe",
+        expected_size=len(full_payload),
+        on_status=statuses.append,
+        retry_delay=0.0,
+    )
+    try:
+        assert calls["n"] == 2
+        assert seen_ranges == ["", f"bytes={split_at}-"]
+        assert any("断点续传" in s for s in statuses)
+        assert dest.exists() and dest.read_bytes() == full_payload
+    finally:
+        dest.unlink(missing_ok=True)

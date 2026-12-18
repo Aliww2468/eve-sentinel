@@ -11,6 +11,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -34,6 +35,7 @@ class UpdateDialog(QDialog):
     """Presents new GitHub Release notes and runs one-click background download + upgrade."""
 
     progress_changed = Signal(int, int)       # downloaded_bytes, total_bytes
+    status_changed = Signal(str)             # transient resume/retry status text
     download_finished = Signal(bool, str)    # ok, path_or_error
 
     def __init__(
@@ -57,6 +59,7 @@ class UpdateDialog(QDialog):
         self.setModal(True)
 
         self.progress_changed.connect(self._on_progress_ui)
+        self.status_changed.connect(self._on_status_ui)
         self.download_finished.connect(self._on_download_done_ui)
         self._build_ui()
 
@@ -120,6 +123,9 @@ class UpdateDialog(QDialog):
         self.btn_open_web.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(self._release.html_url))
         )
+        self.btn_local_pkg = QPushButton("📂 本地安装包")
+        self.btn_local_pkg.setToolTip("若已从群里收到 EVE-Sentinel-Setup-*.exe，可直接选择一键覆盖升级")
+        self.btn_local_pkg.clicked.connect(self._upgrade_from_local_installer)
         self.btn_later = QPushButton("稍后提醒")
         self.btn_later.clicked.connect(self._on_cancel_or_close)
         self.btn_update = QPushButton("立即下载并更新")
@@ -129,6 +135,7 @@ class UpdateDialog(QDialog):
 
         btn_row.addWidget(self.btn_skip)
         btn_row.addWidget(self.btn_open_web)
+        btn_row.addWidget(self.btn_local_pkg)
         btn_row.addStretch()
         btn_row.addWidget(self.btn_later)
         btn_row.addWidget(self.btn_update)
@@ -157,10 +164,12 @@ class UpdateDialog(QDialog):
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.lbl_status.setVisible(True)
-        self.lbl_status.setText("正在连接 GitHub 下载新版本安装包...")
+        self.lbl_status.setStyleSheet("color: #38bdf8;")
+        self.lbl_status.setText("正在连接 GitHub 下载新版本安装包（支持断点续传）...")
 
         url = self._release.installer_url
         fname = self._release.installer_name or f"EVE-Sentinel-Setup-v{self._release.version}.exe"
+        expected_sz = self._release.installer_size
 
         def _worker() -> None:
             try:
@@ -169,6 +178,8 @@ class UpdateDialog(QDialog):
                     filename=fname,
                     on_progress=lambda dl, tot: self.progress_changed.emit(dl, tot),
                     cancel_event=self._cancel_event,
+                    expected_size=expected_sz,
+                    on_status=lambda msg: self.status_changed.emit(msg),
                 )
                 self.download_finished.emit(True, str(path))
             except Exception as exc:
@@ -176,7 +187,35 @@ class UpdateDialog(QDialog):
 
         threading.Thread(target=_worker, name="EVE-UpdateDownloader", daemon=True).start()
 
+    def _on_status_ui(self, msg: str) -> None:
+        self.lbl_status.setStyleSheet("color: #fbbf24;")
+        self.lbl_status.setText(msg)
+
+    def _upgrade_from_local_installer(self) -> None:
+        if self._downloading:
+            return
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "选择本地 EVE-Sentinel 安装包", "", "安装程序 (*.exe)"
+        )
+        if not chosen:
+            return
+        self._launch_and_close(Path(chosen))
+
+    def _launch_and_close(self, installer_path: Path) -> None:
+        try:
+            launch_installer_and_upgrade(installer_path, silent=self.chk_silent.isChecked())
+        except Exception as exc:
+            QMessageBox.warning(self, "启动安装程序失败", f"无法启动安装包：\n{exc}")
+            self.btn_update.setEnabled(True)
+            self.btn_later.setText("关闭")
+            return
+
+        self.accept()
+        if installer_path.suffix.lower() == ".exe" and self._on_request_app_quit:
+            self._on_request_app_quit()
+
     def _on_progress_ui(self, downloaded: int, total: int) -> None:
+        self.lbl_status.setStyleSheet("color: #38bdf8;")
         if total > 0:
             pct = max(0, min(100, int(downloaded * 100 / total)))
             self.progress.setRange(0, 100)
@@ -192,11 +231,12 @@ class UpdateDialog(QDialog):
         self._downloading = False
         if not ok:
             self.btn_update.setEnabled(True)
+            self.btn_update.setText("重试（断点续传）")
             self.btn_skip.setEnabled(True)
             self.btn_later.setText("稍后提醒")
             self.progress.setRange(0, 100)
             self.lbl_status.setStyleSheet("color: #f87171;")
-            self.lbl_status.setText(f"下载失败：{payload}")
+            self.lbl_status.setText(f"下载中断（已保留已下进度，可直接点重试续传）：{payload}")
             return
 
         installer_path = Path(payload)
@@ -204,14 +244,4 @@ class UpdateDialog(QDialog):
         self.progress.setValue(100)
         self.lbl_status.setStyleSheet("color: #4ade80;")
         self.lbl_status.setText("下载完成，正在启动安装程序更新...")
-        try:
-            launch_installer_and_upgrade(installer_path, silent=self.chk_silent.isChecked())
-        except Exception as exc:
-            QMessageBox.warning(self, "启动安装程序失败", f"无法启动安装包：\n{exc}")
-            self.btn_update.setEnabled(True)
-            self.btn_later.setText("关闭")
-            return
-
-        self.accept()
-        if installer_path.suffix.lower() == ".exe" and self._on_request_app_quit:
-            self._on_request_app_quit()
+        self._launch_and_close(installer_path)

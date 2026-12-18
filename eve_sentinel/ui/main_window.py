@@ -61,6 +61,7 @@ from ..core.updater import (
     UpdateCheckResult,
     check_latest_release,
     fetch_announcement_feed,
+    launch_installer_and_upgrade,
     load_cached_announcement_feed,
 )
 from ..models import (
@@ -832,9 +833,13 @@ class MainWindow(QMainWindow):
         self.btn_check_update_now.clicked.connect(lambda: self._start_update_check(manual=True))
         btn_open_ann = QPushButton("📢 更新公告栏")
         btn_open_ann.clicked.connect(self._open_announcement_dialog)
+        btn_local_upd = QPushButton("📂 本地安装包升级")
+        btn_local_upd.setToolTip("选择本地收到的 EVE-Sentinel-Setup-*.exe 直接静默覆盖升级")
+        btn_local_upd.clicked.connect(self._upgrade_from_local_file)
         repo_row.addWidget(self.edit_update_repo, 1)
         repo_row.addWidget(self.btn_check_update_now)
         repo_row.addWidget(btn_open_ann)
+        repo_row.addWidget(btn_local_upd)
         uf.addRow("更新源仓库：", repo_row)
 
         self.lbl_update_status = QLabel(f"当前版本：v{__version__}（配置目录：{get_config_path().parent}）")
@@ -1325,6 +1330,19 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         dlg.exec()
+
+    def _upgrade_from_local_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "选择本地 EVE-Sentinel 安装包", "", "安装程序 (*.exe)"
+        )
+        if not chosen:
+            return
+        try:
+            launch_installer_and_upgrade(Path(chosen), silent=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "启动安装程序失败", f"无法启动安装包：\n{exc}")
+            return
+        self._quit_app()
 
     def _open_announcement_dialog(self) -> None:
         repo = (
