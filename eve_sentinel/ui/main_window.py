@@ -53,7 +53,14 @@ from PySide6.QtWidgets import (
 )
 
 from .. import RUNTIME_COMPAT, __version__
-from ..config import AppConfig, AudioConfig, get_config_path, normalize_eve_chatlog_dir
+from ..config import (
+    AppConfig,
+    AudioConfig,
+    default_eve_chatlog_dir,
+    diagnose_eve_chatlog_dir,
+    get_config_path,
+    normalize_eve_chatlog_dir,
+)
 from ..core.controller import SentinelController
 from ..core.updater import (
     AnnouncementFeed,
@@ -503,16 +510,25 @@ class MainWindow(QMainWindow):
 
         dir_row = QHBoxLayout()
         self.edit_log_dir = QLineEdit(cfg.log_dir)
+        self.edit_log_dir.textChanged.connect(self._update_log_dir_status)
         btn_browse_dir = QPushButton("浏览...")
         btn_browse_dir.clicked.connect(self._browse_log_dir)
+        self.btn_auto_detect_log_dir = QPushButton("自动检测")
+        self.btn_auto_detect_log_dir.clicked.connect(self._auto_detect_log_dir)
         btn_rescan = QPushButton("扫描可用频道")
         btn_rescan.setProperty("accent", "primary")
         btn_rescan.clicked.connect(self._scan_channels_to_list)
         dir_row.addWidget(QLabel("Chatlogs 路径:"))
         dir_row.addWidget(self.edit_log_dir, 1)
         dir_row.addWidget(btn_browse_dir)
+        dir_row.addWidget(self.btn_auto_detect_log_dir)
         dir_row.addWidget(btn_rescan)
         log_layout.addLayout(dir_row)
+
+        self.lbl_log_dir_status = QLabel("")
+        self.lbl_log_dir_status.setWordWrap(True)
+        log_layout.addWidget(self.lbl_log_dir_status)
+        self._update_log_dir_status()
 
         ch_tip = QLabel(
             "勾选你要监控的联盟 Intel / 预警频道（支持同时勾选多个；若新加入频道，点「扫描可用频道」刷新）："
@@ -987,13 +1003,48 @@ class MainWindow(QMainWindow):
                 res.append(item.text().strip())
         return res
 
+    def _update_log_dir_status(self) -> None:
+        level, msg, _ = diagnose_eve_chatlog_dir(self.edit_log_dir.text().strip())
+        styles = {
+            "ok": "color: #4ade80; font-weight: 600;",
+            "wrong_dir": "color: #f87171; font-weight: 600;",
+            "empty": "color: #fbbf24;",
+            "missing": "color: #f87171;",
+        }
+        self.lbl_log_dir_status.setStyleSheet(styles.get(level, "color: #f87171;"))
+        self.lbl_log_dir_status.setText(msg)
+
+    def _auto_detect_log_dir(self) -> None:
+        raw = self.edit_log_dir.text().strip()
+        level, _, _ = diagnose_eve_chatlog_dir(raw)
+        detected = default_eve_chatlog_dir()
+        if detected and Path(detected).is_dir():
+            det_level, _, _ = diagnose_eve_chatlog_dir(detected)
+            if level != "ok" or (detected != raw and det_level == "ok"):
+                self.edit_log_dir.setText(detected)
+                self.statusBar().showMessage(f"已自动定位 EVE 日志目录: {detected}", 4000)
+        self._update_log_dir_status()
+        self._scan_channels_to_list()
+
     def _browse_log_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
-            self, "选择 EVE Chatlogs 目录", self.edit_log_dir.text().strip()
-        )
+        raw = self.edit_log_dir.text().strip()
+        start_dir = ""
+        if raw:
+            p = Path(raw)
+            if p.is_dir():
+                start_dir = str(p)
+            else:
+                for parent in p.parents:
+                    if parent.is_dir():
+                        start_dir = str(parent)
+                        break
+        if not start_dir:
+            start_dir = str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "选择 EVE Chatlogs 目录", start_dir)
         if chosen:
             normalized, _ = normalize_eve_chatlog_dir(chosen)
             self.edit_log_dir.setText(normalized)
+            self._update_log_dir_status()
             self._scan_channels_to_list()
 
     def _collect_full_config(self) -> AppConfig:

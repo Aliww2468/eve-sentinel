@@ -131,6 +131,10 @@ _WRONG_DIR_PATH_HINTS = (
     "sharedcache",
     "appdata/local/ccp",
     "appdata\\local\\ccp",
+    "appdata/local/eve",
+    "appdata\\local\\eve",
+    "appdata/roaming/eve online",
+    "appdata\\roaming\\eve online",
     "program files",
 )
 _WRONG_DIR_ENTRIES = (
@@ -139,6 +143,7 @@ _WRONG_DIR_ENTRIES = (
     "exefile.exe",
     "sharedcache",
     "tq",
+    ".log-audit.json",
 )
 
 
@@ -163,13 +168,15 @@ def diagnose_eve_chatlog_dir(raw_path: str) -> tuple[str, str, int]:
     is_wrong = any(hint in low_path for hint in _WRONG_DIR_PATH_HINTS)
     if not is_wrong:
         try:
-            is_wrong = any((p / entry).exists() for entry in _WRONG_DIR_ENTRIES)
+            is_wrong = any((p / entry).exists() for entry in _WRONG_DIR_ENTRIES) or any(
+                p.glob("eve-online-launcher-*.log")
+            )
         except OSError:
             is_wrong = False
     if is_wrong:
         return (
             "wrong_dir",
-            "⚠ 你选中的是 EVE 启动器或游戏程序目录，而非聊天日志目录！请重新选择「文档\\EVE\\logs\\Chatlogs」（若文档在 D 盘或 OneDrive 下，请去对应位置找 EVE\\logs\\Chatlogs）。",
+            "⚠ 你选中的是 EVE 启动器程序或启动器调试日志目录（非游戏聊天日志）！启动器「工具 → 打开日志目录」打开的不是聊天日志，请重新选择「文档\\EVE\\logs\\Chatlogs」（若文档在 D 盘或 OneDrive 下，请去对应位置找 EVE\\logs\\Chatlogs）。",
             0,
         )
     return (

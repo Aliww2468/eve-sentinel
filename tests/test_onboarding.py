@@ -232,6 +232,13 @@ def test_chatlog_dir_normalize_and_diagnose(tmp_path: Path) -> None:
     level_wrong, msg_wrong, cnt_wrong = diagnose_eve_chatlog_dir(str(launcher_dir))
     assert level_wrong == "wrong_dir" and cnt_wrong == 0 and "启动器" in msg_wrong
 
+    launcher_logs_dir = tmp_path / "AppData" / "Roaming" / "EVE Online" / "logs"
+    launcher_logs_dir.mkdir(parents=True)
+    (launcher_logs_dir / ".log-audit.json").write_text("{}", encoding="utf-8")
+    (launcher_logs_dir / "eve-online-launcher-2026.12.19.log").write_text("log", encoding="utf-8")
+    level_ll, msg_ll, cnt_ll = diagnose_eve_chatlog_dir(str(launcher_logs_dir))
+    assert level_ll == "wrong_dir" and cnt_ll == 0 and "启动器调试日志" in msg_ll
+
     level_miss, msg_miss, cnt_miss = diagnose_eve_chatlog_dir(str(tmp_path / "does-not-exist"))
     assert level_miss == "missing" and cnt_miss == 0 and "不存在" in msg_miss
 
@@ -283,4 +290,38 @@ def test_onboarding_wizard_recheck_recovers_from_wrong_launcher_dir(
         assert Path(wiz.edit_log_dir.text().strip()) == good_dir
         assert "✓ 目录有效" in wiz.lbl_log_status.text()
     finally:
+        controller.shutdown()
+
+
+def test_main_window_auto_detect_log_dir(tmp_path: Path, monkeypatch) -> None:
+    import eve_sentinel.ui.main_window as mw_mod
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+
+    launcher_dir = tmp_path / "AppData" / "Local" / "eve-online"
+    launcher_dir.mkdir(parents=True)
+    good_dir = tmp_path / "Docs" / "EVE" / "logs" / "Chatlogs"
+    good_dir.mkdir(parents=True)
+    (good_dir / "Local_20260101.txt").write_text("ok", encoding="utf-8")
+
+    cfg = AppConfig(log_dir=str(launcher_dir), onboarding_completed=True)
+    cfg.audio.enabled = False
+    controller = SentinelController(
+        config=cfg,
+        config_path=tmp_path / "config.json",
+        mods_dir=tmp_path / "mods",
+        mod_configs_dir=tmp_path / "mod_configs",
+    )
+    win = MainWindow(controller)
+    try:
+        assert "启动器" in win.lbl_log_dir_status.text()
+        monkeypatch.setattr(mw_mod, "default_eve_chatlog_dir", lambda: str(good_dir))
+        win._auto_detect_log_dir()
+        app.processEvents()
+
+        assert Path(win.edit_log_dir.text().strip()) == good_dir
+        assert "✓ 目录有效" in win.lbl_log_dir_status.text()
+    finally:
+        win.close()
         controller.shutdown()

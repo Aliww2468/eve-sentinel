@@ -9,7 +9,7 @@
 
 - **📂 EVE 聊天日志自动检测强化与防呆提示**
   - 自动读取 Windows 真实「文档」目录（支持文档迁移至 D/E 盘与 OneDrive 重定向）。
-  - 误选 EVE 启动器或游戏程序目录（如 `AppData\Local\eve-online`）时给出明确纠错提醒；选到 `EVE` 或 `EVE\logs` 父目录自动钻入 `Chatlogs`；点击「重新检测」自动重新探测有效目录。
+  - 误选 EVE 启动器程序或启动器调试日志目录（如 `AppData\Local\eve-online`、`AppData\Roaming\EVE Online\logs`）时给出明确纠错提醒；选到 `EVE` 或 `EVE\logs` 父目录自动钻入 `Chatlogs`；新手引导「重新检测」与主窗口「联盟日志与声音规则」目录选择行均支持一键「自动检测」与实时防呆提示。
 - **🎯 Local 视觉默认规则优化**
   - 新建监控区默认仅开启红名检测，橙名 / 白名 / 人数增加默认关闭，降低新手初期误报干扰（仍可随时按需勾选）。
 - **💰 新增内置 Mod「赏金统计 (bounty_tracker)」& 战斗守护优化**
