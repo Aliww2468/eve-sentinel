@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import RUNTIME_COMPAT, __version__
-from ..config import AppConfig, AudioConfig, get_config_path
+from ..config import AppConfig, AudioConfig, get_config_path, normalize_eve_chatlog_dir
 from ..core.controller import SentinelController
 from ..core.updater import (
     AnnouncementFeed,
@@ -992,7 +992,8 @@ class MainWindow(QMainWindow):
             self, "选择 EVE Chatlogs 目录", self.edit_log_dir.text().strip()
         )
         if chosen:
-            self.edit_log_dir.setText(chosen)
+            normalized, _ = normalize_eve_chatlog_dir(chosen)
+            self.edit_log_dir.setText(normalized)
             self._scan_channels_to_list()
 
     def _collect_full_config(self) -> AppConfig:

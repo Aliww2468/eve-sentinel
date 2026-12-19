@@ -1,0 +1,10 @@
+{
+  "id": "bounty_tracker",
+  "name": "赏金统计（多角色 · 悬浮窗 · ESS）",
+  "version": "1.0.0",
+  "author": "EVE-Sentinel",
+  "description": "独立统计所有角色的刷怪赏金：悬浮窗实时显示每角色到手/ESS 暂存/ISK 时薪与趋势图，主窗口标签页查看日/周/总计。建议与 combat_guard 的赏金 HUD 二选一，避免重复显示。",
+  "entry": "main.py",
+  "api_version": "1.0",
+  "tags": ["赏金", "ESS", "悬浮窗", "多角色"]
+}

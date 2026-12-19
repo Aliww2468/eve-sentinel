@@ -129,9 +129,9 @@ class LocalWatchZone:
     member_list_region: Optional[RectRegion] = None
     header_count_region: Optional[RectRegion] = None
     detect_red: bool = True
-    detect_orange: bool = True
-    detect_neutral: bool = True
-    detect_count_increase: bool = True
+    detect_orange: bool = False
+    detect_neutral: bool = False
+    detect_count_increase: bool = False
     min_standing_pixels: int = 10
     neutral_min_text_pixels: int = 18
     neutral_row_height: int = 18
@@ -177,9 +177,9 @@ class LocalWatchZone:
             member_list_region=RectRegion.from_dict(data.get("member_list_region")),
             header_count_region=RectRegion.from_dict(data.get("header_count_region")),
             detect_red=bool(data.get("detect_red", True)),
-            detect_orange=bool(data.get("detect_orange", True)),
-            detect_neutral=bool(data.get("detect_neutral", True)),
-            detect_count_increase=bool(data.get("detect_count_increase", True)),
+            detect_orange=bool(data.get("detect_orange", False)),
+            detect_neutral=bool(data.get("detect_neutral", False)),
+            detect_count_increase=bool(data.get("detect_count_increase", False)),
             min_standing_pixels=int(data.get("min_standing_pixels", 10)),
             neutral_min_text_pixels=int(data.get("neutral_min_text_pixels", 18)),
             neutral_row_height=int(data.get("neutral_row_height", 18)),

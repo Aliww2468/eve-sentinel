@@ -262,8 +262,15 @@ def test_local_vision_analysis_and_gate_grace() -> None:
     sm = StarMap.load()
     cfg = AppConfig(gate_jump_grace_seconds=5, cooldown_seconds=30)
     engine = AlertEngine(cfg, sm)
+    # Default detection policy enables red standing only
+    default_zone = LocalWatchZone(name="DefaultCheck")
+    assert default_zone.detect_red is True
+    assert default_zone.detect_orange is False
+    assert default_zone.detect_neutral is False
+    assert default_zone.detect_count_increase is False
+
     zone = LocalWatchZone(
-        name="MainLocal", character_name="MainPilot", confirm_frames=2, self_neutral_offset=1
+        name="MainLocal", character_name="MainPilot", confirm_frames=2, self_neutral_offset=1, detect_neutral=True
     )
 
     # 1 unbadged row = self only -> must NOT trigger neutral alert

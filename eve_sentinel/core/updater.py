@@ -611,9 +611,12 @@ def build_patch_archive(
     files: list[Path] = [
         p for p in sorted((root / "eve_sentinel").rglob("*.py")) if "__pycache__" not in p.parts
     ]
-    for mod_sub in (root / "mods" / "combat_guard").rglob("*"):
-        if mod_sub.is_file() and "__pycache__" not in mod_sub.parts:
-            files.append(mod_sub)
+    for mod_dir_name in ("combat_guard", "bounty_tracker"):
+        mod_root = root / "mods" / mod_dir_name
+        if mod_root.is_dir():
+            for mod_sub in sorted(mod_root.rglob("*")):
+                if mod_sub.is_file() and "__pycache__" not in mod_sub.parts:
+                    files.append(mod_sub)
     for extra in (root / "mods" / "keyword_watch.py", root / "ANNOUNCEMENTS.md"):
         if extra.is_file():
             files.append(extra)

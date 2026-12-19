@@ -32,7 +32,12 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
-from ..config import AppConfig
+from ..config import (
+    AppConfig,
+    default_eve_chatlog_dir,
+    diagnose_eve_chatlog_dir,
+    normalize_eve_chatlog_dir,
+)
 from ..core.controller import SentinelController
 from ..core.window_capture import (
     capture_window_bgr,
@@ -630,7 +635,12 @@ class OnboardingWizard(QWidget):
         return page
 
     def _load_from_existing_config(self, cfg: AppConfig) -> None:
-        self.edit_log_dir.setText(cfg.log_dir)
+        log_dir = cfg.log_dir
+        if not (log_dir and Path(log_dir).is_dir()):
+            detected = default_eve_chatlog_dir()
+            if detected and Path(detected).is_dir():
+                log_dir = detected
+        self.edit_log_dir.setText(log_dir)
         self._update_log_dir_status()
         self._scan_channels()
         self.spin_jumps_high.setValue(cfg.alert_jumps_high)
@@ -742,31 +752,45 @@ class OnboardingWizard(QWidget):
         self.update()
 
     def _update_log_dir_status(self) -> None:
-        raw = self.edit_log_dir.text().strip()
-        p = Path(raw) if raw else Path("")
-        if raw and p.exists() and p.is_dir():
-            txt_count = sum(1 for _ in p.glob("*.txt"))
-            if txt_count > 0:
-                self.lbl_log_status.setStyleSheet("color: #4ade80; font-weight: 600;")
-                self.lbl_log_status.setText(f"✓ 目录有效，检测到 {txt_count} 份 EVE 聊天日志文件。")
-            else:
-                self.lbl_log_status.setStyleSheet("color: #fbbf24;")
-                self.lbl_log_status.setText(
-                    "⚠ 目录存在，但暂未发现 .txt 日志文件。请先登录 EVE 并开启「记录聊天到文件」。"
-                )
-        else:
-            self.lbl_log_status.setStyleSheet("color: #f87171;")
-            self.lbl_log_status.setText("✗ 目录不存在，请确认 EVE 已安装并点击「浏览更换目录」手动定位。")
+        level, msg, _ = diagnose_eve_chatlog_dir(self.edit_log_dir.text().strip())
+        styles = {
+            "ok": "color: #4ade80; font-weight: 600;",
+            "wrong_dir": "color: #f87171; font-weight: 600;",
+            "empty": "color: #fbbf24;",
+            "missing": "color: #f87171;",
+        }
+        self.lbl_log_status.setStyleSheet(styles.get(level, "color: #f87171;"))
+        self.lbl_log_status.setText(msg)
 
     def _browse_log_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
-            self, "选择 EVE Chatlogs 目录", self.edit_log_dir.text().strip()
-        )
+        raw = self.edit_log_dir.text().strip()
+        start_dir = ""
+        if raw:
+            p = Path(raw)
+            if p.is_dir():
+                start_dir = str(p)
+            else:
+                for parent in p.parents:
+                    if parent.is_dir():
+                        start_dir = str(parent)
+                        break
+        if not start_dir:
+            start_dir = str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "选择 EVE Chatlogs 目录", start_dir)
         if chosen:
-            self.edit_log_dir.setText(chosen)
+            normalized, _ = normalize_eve_chatlog_dir(chosen)
+            self.edit_log_dir.setText(normalized)
             self._scan_channels()
 
     def _recheck_log_dir(self) -> None:
+        raw = self.edit_log_dir.text().strip()
+        level, _, _ = diagnose_eve_chatlog_dir(raw)
+        if level != "ok":
+            detected = default_eve_chatlog_dir()
+            if detected and detected != raw and Path(detected).is_dir():
+                det_level, _, _ = diagnose_eve_chatlog_dir(detected)
+                if level in ("wrong_dir", "missing") or det_level == "ok":
+                    self.edit_log_dir.setText(detected)
         self._update_log_dir_status()
         self._scan_channels()
 

@@ -8,7 +8,15 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
-from eve_sentinel.config import AppConfig, BarkConfig, load_config, save_config
+from eve_sentinel.config import (
+    AppConfig,
+    BarkConfig,
+    default_eve_chatlog_dir,
+    diagnose_eve_chatlog_dir,
+    load_config,
+    normalize_eve_chatlog_dir,
+    save_config,
+)
 from eve_sentinel.core.controller import SentinelController
 from eve_sentinel.models import LocalWatchZone, RectRegion
 from eve_sentinel.ui.main_window import MainWindow
@@ -197,4 +205,82 @@ def test_spotlight_tour_overlay_steps_and_dawn_light_render(tmp_path: Path) -> N
         assert win._tour_overlay is None
     finally:
         win.close()
+        controller.shutdown()
+
+
+def test_chatlog_dir_normalize_and_diagnose(tmp_path: Path) -> None:
+    eve_root = tmp_path / "EVE"
+    logs_dir = eve_root / "logs"
+    chatlogs_dir = logs_dir / "Chatlogs"
+    chatlogs_dir.mkdir(parents=True)
+
+    norm_eve, drilled_eve = normalize_eve_chatlog_dir(str(eve_root))
+    assert drilled_eve is True and Path(norm_eve) == chatlogs_dir
+
+    norm_logs, drilled_logs = normalize_eve_chatlog_dir(str(logs_dir))
+    assert drilled_logs is True and Path(norm_logs) == chatlogs_dir
+
+    level_empty, msg_empty, cnt_empty = diagnose_eve_chatlog_dir(str(chatlogs_dir))
+    assert level_empty == "empty" and cnt_empty == 0 and "暂未发现" in msg_empty
+
+    (chatlogs_dir / "Local_20260101_000000.txt").write_text("ok", encoding="utf-8")
+    level_ok, msg_ok, cnt_ok = diagnose_eve_chatlog_dir(str(chatlogs_dir))
+    assert level_ok == "ok" and cnt_ok == 1 and "✓ 目录有效" in msg_ok
+
+    launcher_dir = tmp_path / "AppData" / "Local" / "eve-online"
+    launcher_dir.mkdir(parents=True)
+    level_wrong, msg_wrong, cnt_wrong = diagnose_eve_chatlog_dir(str(launcher_dir))
+    assert level_wrong == "wrong_dir" and cnt_wrong == 0 and "启动器" in msg_wrong
+
+    level_miss, msg_miss, cnt_miss = diagnose_eve_chatlog_dir(str(tmp_path / "does-not-exist"))
+    assert level_miss == "missing" and cnt_miss == 0 and "不存在" in msg_miss
+
+
+def test_default_eve_chatlog_dir_uses_windows_documents_redirect(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import eve_sentinel.config as cfg_mod
+
+    docs = tmp_path / "D_Docs"
+    chatlogs = docs / "EVE" / "logs" / "Chatlogs"
+    chatlogs.mkdir(parents=True)
+    (chatlogs / "Local_20260101.txt").write_text("ok", encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "_get_windows_documents_dir", lambda: docs)
+
+    assert Path(default_eve_chatlog_dir()) == chatlogs
+
+
+def test_onboarding_wizard_recheck_recovers_from_wrong_launcher_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import eve_sentinel.ui.onboarding_wizard as wiz_mod
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+
+    launcher_dir = tmp_path / "AppData" / "Local" / "eve-online"
+    launcher_dir.mkdir(parents=True)
+    good_dir = tmp_path / "Docs" / "EVE" / "logs" / "Chatlogs"
+    good_dir.mkdir(parents=True)
+    (good_dir / "Local_20260101.txt").write_text("ok", encoding="utf-8")
+
+    cfg = AppConfig(log_dir=str(launcher_dir), onboarding_completed=False)
+    cfg.audio.enabled = False
+    controller = SentinelController(
+        config=cfg,
+        config_path=tmp_path / "config.json",
+        mods_dir=tmp_path / "mods",
+        mod_configs_dir=tmp_path / "mod_configs",
+    )
+    try:
+        wiz = OnboardingWizard(controller)
+        assert "启动器" in wiz.lbl_log_status.text()
+
+        monkeypatch.setattr(wiz_mod, "default_eve_chatlog_dir", lambda: str(good_dir))
+        wiz._recheck_log_dir()
+        app.processEvents()
+
+        assert Path(wiz.edit_log_dir.text().strip()) == good_dir
+        assert "✓ 目录有效" in wiz.lbl_log_status.text()
+    finally:
         controller.shutdown()

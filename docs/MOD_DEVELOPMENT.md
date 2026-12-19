@@ -96,3 +96,4 @@ class HelloMod(SentinelMod):
 
 - [mods/combat_guard/main.py](../mods/combat_guard/main.py) — 文件夹 Mod：Gamelogs 防反跳/防御告警 + 势力怪提醒 + 赏金 ISK/h 星图 HUD
 - [mods/keyword_watch.py](../mods/keyword_watch.py) — 单文件 Mod：聊天关键词/黑名单 + 框选区域定时 OCR 监控
+- [mods/bounty_tracker/](../mods/bounty_tracker/main.py) — 多文件 Mod：全角色赏金统计 + 置顶悬浮窗（`QWidget` 自由窗口）+ ESS 比例折算 + 主窗口标签页（`create_tab_widget`）+ 日/周/总计持久化。与 `combat_guard` 的赏金 HUD 功能重叠，建议二选一。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import asdict, dataclass, field
 import json
 import os
@@ -12,17 +13,170 @@ from typing import Any
 from .models import LocalWatchZone
 
 
-def default_eve_chatlog_dir() -> str:
-    """Detect the default Windows EVE Online Chatlogs directory."""
+def _get_windows_documents_dir() -> Path | None:
+    """Resolve the real Windows Documents folder (handles redirection & OneDrive)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import uuid
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        folder_id = uuid.UUID("{FDD39AD0-238F-46F9-AD04-8D5948010359}")
+        guid = _GUID.from_buffer_copy(folder_id.bytes_le)
+        out_path = ctypes.c_wchar_p()
+        rc = ctypes.windll.shell32.SHGetKnownFolderPath(
+            ctypes.byref(guid), 0, None, ctypes.byref(out_path)
+        )
+        if rc == 0 and out_path.value:
+            val = out_path.value
+            ctypes.windll.ole32.CoTaskMemFree(out_path)
+            return Path(val)
+        if out_path.value:
+            ctypes.windll.ole32.CoTaskMemFree(out_path)
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            raw, _ = winreg.QueryValueEx(key, "Personal")
+            if raw:
+                return Path(os.path.expandvars(str(raw)))
+    except Exception:
+        pass
+    return None
+
+
+def _iter_eve_chatlog_candidates() -> list[Path]:
+    """Collect candidate EVE Chatlogs directories in priority order."""
+    raw_candidates: list[Path] = []
+    docs = _get_windows_documents_dir()
+    if docs is not None:
+        raw_candidates.append(docs / "EVE" / "logs" / "Chatlogs")
+    for env_key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        od = os.environ.get(env_key, "").strip()
+        if od:
+            base = Path(od)
+            raw_candidates.append(base / "Documents" / "EVE" / "logs" / "Chatlogs")
+            raw_candidates.append(base / "文档" / "EVE" / "logs" / "Chatlogs")
     home = Path.home()
-    candidates = [
-        home / "Documents" / "EVE" / "logs" / "Chatlogs",
-        home / "OneDrive" / "Documents" / "EVE" / "logs" / "Chatlogs",
-    ]
+    raw_candidates.append(home / "Documents" / "EVE" / "logs" / "Chatlogs")
+    raw_candidates.append(home / "OneDrive" / "Documents" / "EVE" / "logs" / "Chatlogs")
+    raw_candidates.append(Path("D:/Documents/EVE/logs/Chatlogs"))
+    raw_candidates.append(Path("E:/Documents/EVE/logs/Chatlogs"))
+
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for path in raw_candidates:
+        key = os.path.normcase(os.path.normpath(str(path)))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(path)
+    return deduped
+
+
+def default_eve_chatlog_dir() -> str:
+    """Detect the best Windows EVE Online Chatlogs directory."""
+    candidates = _iter_eve_chatlog_candidates()
+    first_existing: Path | None = None
     for path in candidates:
-        if path.exists():
-            return str(path)
-    return str(candidates[0])
+        try:
+            if not (path.exists() and path.is_dir()):
+                continue
+            if first_existing is None:
+                first_existing = path
+            if any(path.glob("*.txt")):
+                return str(path)
+        except OSError:
+            continue
+    if first_existing is not None:
+        return str(first_existing)
+    if candidates:
+        return str(candidates[0])
+    return str(Path.home() / "Documents" / "EVE" / "logs" / "Chatlogs")
+
+
+def normalize_eve_chatlog_dir(raw_path: str) -> tuple[str, bool]:
+    """Drill into Chatlogs subdirectory when user picks EVE or EVE/logs parent dir."""
+    raw = (raw_path or "").strip()
+    if not raw:
+        return raw, False
+    p = Path(raw)
+    try:
+        if not (p.exists() and p.is_dir()):
+            return raw, False
+        if any(p.glob("*.txt")):
+            return raw, False
+        for rel in (Path("Chatlogs"), Path("logs") / "Chatlogs", Path("EVE") / "logs" / "Chatlogs"):
+            sub = p / rel
+            if sub.exists() and sub.is_dir():
+                return str(sub), True
+    except OSError:
+        return raw, False
+    return raw, False
+
+
+_WRONG_DIR_PATH_HINTS = (
+    "eve-online",
+    "sharedcache",
+    "appdata/local/ccp",
+    "appdata\\local\\ccp",
+    "program files",
+)
+_WRONG_DIR_ENTRIES = (
+    "eve-online.exe",
+    "evelauncher.exe",
+    "exefile.exe",
+    "sharedcache",
+    "tq",
+)
+
+
+def diagnose_eve_chatlog_dir(raw_path: str) -> tuple[str, str, int]:
+    """Diagnose an EVE Chatlogs path -> (level, message, txt_count)."""
+    raw = (raw_path or "").strip()
+    p = Path(raw) if raw else Path("")
+    if not raw or not (p.exists() and p.is_dir()):
+        return (
+            "missing",
+            "✗ 目录不存在，请确认 EVE 已安装并点击「浏览更换目录」手动定位（通常在「文档\\EVE\\logs\\Chatlogs」）。",
+            0,
+        )
+    try:
+        txt_count = sum(1 for _ in p.glob("*.txt"))
+    except OSError:
+        txt_count = 0
+    if txt_count > 0:
+        return ("ok", f"✓ 目录有效，检测到 {txt_count} 份 EVE 聊天日志文件。", txt_count)
+
+    low_path = raw.lower()
+    is_wrong = any(hint in low_path for hint in _WRONG_DIR_PATH_HINTS)
+    if not is_wrong:
+        try:
+            is_wrong = any((p / entry).exists() for entry in _WRONG_DIR_ENTRIES)
+        except OSError:
+            is_wrong = False
+    if is_wrong:
+        return (
+            "wrong_dir",
+            "⚠ 你选中的是 EVE 启动器或游戏程序目录，而非聊天日志目录！请重新选择「文档\\EVE\\logs\\Chatlogs」（若文档在 D 盘或 OneDrive 下，请去对应位置找 EVE\\logs\\Chatlogs）。",
+            0,
+        )
+    return (
+        "empty",
+        "⚠ 目录存在，但暂未发现 .txt 日志文件。请先登录 EVE 并开启「记录聊天到文件」，然后点击「重新检测」。",
+        0,
+    )
 
 
 VALID_UI_THEMES = (
