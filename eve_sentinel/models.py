@@ -138,6 +138,7 @@ class LocalWatchZone:
     neutral_exclude_top_rows: int = 0
     self_neutral_offset: int = 1
     confirm_frames: int = 2
+    min_confidence: int = 65
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +164,7 @@ class LocalWatchZone:
             "neutral_exclude_top_rows": self.neutral_exclude_top_rows,
             "self_neutral_offset": self.self_neutral_offset,
             "confirm_frames": self.confirm_frames,
+            "min_confidence": self.min_confidence,
         }
 
     @classmethod
@@ -186,6 +188,7 @@ class LocalWatchZone:
             neutral_exclude_top_rows=int(data.get("neutral_exclude_top_rows", 0)),
             self_neutral_offset=max(0, int(data.get("self_neutral_offset", 1))),
             confirm_frames=max(1, int(data.get("confirm_frames", 2))),
+            min_confidence=max(30, min(95, int(data.get("min_confidence", 65)))),
         )
 
 
@@ -205,6 +208,8 @@ class LocalVisionSnapshot:
     header_raw_text: str = ""
     count_increased: bool = False
     previous_header_count: Optional[int] = None
+    confidence: int = 0
+    filtered_low_conf_rows: int = 0
     error: str = ""
 
     @property

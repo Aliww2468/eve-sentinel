@@ -374,3 +374,40 @@ def test_frozen_user_data_dir_uses_appdata(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
     assert get_user_data_dir() == tmp_path / "Roaming" / "EVE-Sentinel"
     assert get_config_path() == tmp_path / "Roaming" / "EVE-Sentinel" / "config.json"
+
+
+def test_local_vision_confidence_filters_semitransparent_space_nebula_and_glow() -> None:
+    z = LocalWatchZone(name="ConfTest")
+    assert z.min_confidence == 65
+    assert LocalWatchZone.from_dict(z.to_dict()).min_confidence == 65
+
+    # Build a dark Local list with 2 real friendly pilots at top
+    # and semi-transparent space nebula / isolated red light / bright white glow below.
+    img = np.full((240, 220, 3), (20, 18, 16), dtype=np.uint8)
+    cv2.rectangle(img, (8, 10), (18, 20), (50, 195, 50), -1)
+    cv2.putText(img, "xianbei114514", (26, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+    cv2.rectangle(img, (8, 32), (18, 42), (50, 195, 50), -1)
+    cv2.putText(img, "xingkongshuangyu0", (26, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+
+    # 1. Large diffuse red nebula bleeding across the left badge column
+    nebula = np.zeros_like(img, dtype=np.uint8)
+    cv2.ellipse(nebula, (60, 115), (90, 42), 0, 0, 360, (25, 30, 190), -1)
+    # 2. Isolated compact red sun/station dot inside badge column (NO pilot name text on the right)
+    cv2.rectangle(nebula, (9, 175), (19, 185), (20, 25, 225), -1)
+    # 3. Large diffuse bright white glow (gate flash / nebula haze)
+    cv2.ellipse(nebula, (125, 210), (65, 26), 0, 0, 360, (195, 195, 195), -1)
+    nebula = cv2.GaussianBlur(nebula, (31, 31), 0)
+    # Keep the isolated red dot crisp so it specifically exercises the "must have right-side name text" rule
+    cv2.rectangle(nebula, (9, 175), (19, 185), (20, 25, 225), -1)
+    img = cv2.add(img, nebula)
+
+    res_clean = analyze_member_list_image(img, min_confidence=65)
+    assert (res_clean.red_rows, res_clean.orange_rows, res_clean.neutral_rows, res_clean.friendly_rows) == (0, 0, 0, 2)
+    assert res_clean.filtered_low_conf_rows >= 1
+
+    # Adding a real hostile red pilot (compact red badge + crisp white pilot name) must still be detected with high confidence
+    cv2.rectangle(img, (8, 56), (18, 66), (25, 25, 230), -1)
+    cv2.putText(img, "RedScout", (26, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+    res_hostile = analyze_member_list_image(img, min_confidence=65)
+    assert (res_hostile.red_rows, res_hostile.orange_rows, res_hostile.neutral_rows, res_hostile.friendly_rows) == (1, 0, 0, 2)
+    assert res_hostile.threat_confidence >= 70

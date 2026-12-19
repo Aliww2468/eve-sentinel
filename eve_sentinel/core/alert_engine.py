@@ -316,6 +316,8 @@ class AlertEngine:
         ]
         if snapshot.header_count is not None:
             details.append(f"标题人数：{snapshot.header_count}")
+        if snapshot.confidence > 0:
+            details.append(f"识别可信度：{snapshot.confidence}%")
         if snapshot.total_detected_rows > 0:
             details.append(
                 f"列表行统计：红 {snapshot.red_rows} / 橙 {snapshot.orange_rows} / "

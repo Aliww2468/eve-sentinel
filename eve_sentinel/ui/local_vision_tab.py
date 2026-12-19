@@ -339,6 +339,14 @@ class LocalVisionTab(QWidget):
         self.spin_confirm = QSpinBox()
         self.spin_confirm.setRange(1, 6)
         self.spin_confirm.valueChanged.connect(self._save_current_form)
+        self.spin_min_confidence = QSpinBox()
+        self.spin_min_confidence.setRange(30, 95)
+        self.spin_min_confidence.setSuffix(" %")
+        self.spin_min_confidence.setToolTip(
+            "综合评估色块紧凑度、饱和度、右侧角色名笔画锐度与行高匹配度（0–100%）。\n"
+            "调高（如 75%）更防半透明太空星云/光斑误报；调低（如 50%）更灵敏。"
+        )
+        self.spin_min_confidence.valueChanged.connect(self._save_current_form)
         row2.addWidget(QLabel("预估行高(px):"))
         row2.addWidget(self.spin_row_h)
         row2.addSpacing(10)
@@ -347,6 +355,9 @@ class LocalVisionTab(QWidget):
         row2.addSpacing(10)
         row2.addWidget(QLabel("连续命中帧数:"))
         row2.addWidget(self.spin_confirm)
+        row2.addSpacing(10)
+        row2.addWidget(QLabel("最小可信度:"))
+        row2.addWidget(self.spin_min_confidence)
         row2.addStretch()
         tune_form.addRow(row2)
         d_layout.addLayout(tune_form)
@@ -466,6 +477,7 @@ class LocalVisionTab(QWidget):
             self.spin_row_h.setValue(z.neutral_row_height)
             self.spin_exclude_top.setValue(z.neutral_exclude_top_rows)
             self.spin_confirm.setValue(z.confirm_frames)
+            self.spin_min_confidence.setValue(z.min_confidence)
         finally:
             self._loading_form = False
 
@@ -542,6 +554,7 @@ class LocalVisionTab(QWidget):
         z.neutral_row_height = self.spin_row_h.value()
         z.neutral_exclude_top_rows = self.spin_exclude_top.value()
         z.confirm_frames = self.spin_confirm.value()
+        z.min_confidence = self.spin_min_confidence.value()
 
         idx = self.zone_list.currentRow()
         if 0 <= idx < self.zone_list.count():
@@ -665,10 +678,15 @@ class LocalVisionTab(QWidget):
         eff_neutral = max(0, snap.neutral_rows - max(0, z.self_neutral_offset))
         parts: list[str] = []
         if z.member_list_region and z.member_list_region.is_valid():
+            filtered_tip = (
+                f"（已过滤低可信噪点 {snap.filtered_low_conf_rows} 处）"
+                if snap.filtered_low_conf_rows > 0
+                else ""
+            )
             parts.append(
                 f"成员行：红 {snap.red_rows} / 橙 {snap.orange_rows} / "
                 f"外来白名 {eff_neutral}（无标 {snap.neutral_rows} - 自身抵消 {z.self_neutral_offset}）/ "
-                f"友军 {snap.friendly_rows}"
+                f"友军 {snap.friendly_rows} | 可信度 {snap.confidence}%{filtered_tip}"
             )
         if z.header_count_region and z.header_count_region.is_valid():
             cnt_txt = str(snap.header_count) if snap.header_count is not None else "未识别到数字"

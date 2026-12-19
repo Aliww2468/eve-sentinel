@@ -42,6 +42,7 @@ class DetectedRow:
     orange_px: int = 0
     friendly_px: int = 0
     text_px: int = 0
+    confidence: float = 1.0
 
 
 @dataclass
@@ -50,11 +51,41 @@ class MemberListAnalysis:
     orange_rows: int = 0
     neutral_rows: int = 0
     friendly_rows: int = 0
+    filtered_low_conf_rows: int = 0
     rows: list[DetectedRow] = field(default_factory=list)
 
     @property
     def total_rows(self) -> int:
         return self.red_rows + self.orange_rows + self.neutral_rows + self.friendly_rows
+
+    @property
+    def threat_confidence(self) -> int:
+        threats = [r.confidence for r in self.rows if r.category in ("red", "orange", "neutral")]
+        return int(round(max(threats) * 100)) if threats else 0
+
+    @property
+    def avg_confidence(self) -> int:
+        if not self.rows:
+            return 0
+        return int(round((sum(r.confidence for r in self.rows) / len(self.rows)) * 100))
+
+
+def _filter_compact_badges(mask: np.ndarray, max_dim: int = 22) -> np.ndarray:
+    """Keep only compact standing-badge blobs; reject diffuse nebula/glow patches."""
+    if mask.size == 0 or not np.any(mask):
+        return mask
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num_labels <= 1:
+        return np.zeros_like(mask)
+    keep = np.zeros(num_labels, dtype=np.uint8)
+    for lbl in range(1, num_labels):
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if 8 <= area <= 420 and 3 <= bw <= max_dim and 3 <= bh <= max_dim:
+            if area / float(bw * bh) >= 0.35:
+                keep[lbl] = 255
+    return keep[labels]
 
 
 def analyze_member_list_image(
@@ -63,6 +94,7 @@ def analyze_member_list_image(
     neutral_min_text_pixels: int = 18,
     expected_row_height: int = 18,
     exclude_top_rows: int = 0,
+    min_confidence: int = 65,
 ) -> MemberListAnalysis:
     """Analyze a cropped EVE Local member list screenshot (BGR ndarray).
 
@@ -78,24 +110,26 @@ def analyze_member_list_image(
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
     # HSV ranges tuned for EVE Photon UI standing badges (OpenCV H: 0..179, S: 0..255, V: 0..255)
-    red_mask_1 = cv2.inRange(hsv, np.array([0, 115, 95]), np.array([8, 255, 255]))
-    red_mask_2 = cv2.inRange(hsv, np.array([168, 115, 95]), np.array([179, 255, 255]))
+    red_mask_1 = cv2.inRange(hsv, np.array([0, 130, 95]), np.array([8, 255, 255]))
+    red_mask_2 = cv2.inRange(hsv, np.array([168, 130, 95]), np.array([179, 255, 255]))
     red_mask = cv2.bitwise_or(red_mask_1, red_mask_2)
 
-    orange_mask = cv2.inRange(hsv, np.array([9, 125, 120]), np.array([24, 255, 255]))
+    orange_mask = cv2.inRange(hsv, np.array([9, 135, 120]), np.array([24, 255, 255]))
 
     blue_mask = cv2.inRange(hsv, np.array([92, 85, 85]), np.array([128, 255, 255]))
     green_mask = cv2.inRange(hsv, np.array([42, 80, 80]), np.array([86, 255, 255]))
     purple_mask = cv2.inRange(hsv, np.array([130, 75, 85]), np.array([162, 255, 255]))
     friendly_mask = cv2.bitwise_or(cv2.bitwise_or(blue_mask, green_mask), purple_mask)
 
-    # Bright low-saturation pixels represent pilot names on dark EVE UI background.
-    # Also compute adaptive background brightness so slightly lighter semi-transparent panels don't trigger false rows.
+    # Bright low-saturation pixels represent sharp pilot names on dark EVE UI background.
+    # Morphological top-hat suppresses diffuse space glow/nebula while keeping thin glyph strokes crisp.
     v_chan = hsv[:, :, 2]
     s_chan = hsv[:, :, 1]
     bg_v = float(np.percentile(v_chan, 35))
     text_v_thresh = int(max(115, min(200, bg_v + 55)))
-    text_mask = ((v_chan >= text_v_thresh) & (s_chan <= 68)).astype(np.uint8) * 255
+    tophat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    text_tophat = cv2.morphologyEx(v_chan, cv2.MORPH_TOPHAT, tophat_kernel)
+    text_mask = ((v_chan >= text_v_thresh) & (s_chan <= 68) & (text_tophat >= 32)).astype(np.uint8) * 255
 
     # Light morphological open removes isolated 1px starfield/anti-alias speckles while keeping standing badges intact
     badge_kernel = np.ones((2, 2), np.uint8)
@@ -104,16 +138,16 @@ def analyze_member_list_image(
     friendly_mask = cv2.morphologyEx(friendly_mask, cv2.MORPH_OPEN, badge_kernel)
 
     # EVE standing badges (+ / * / - / orange) ONLY appear in the left icon column.
-    # Restrict standing color masks to that left column so red space objects / background
-    # icons bleeding through the right side of the semi-transparent Local panel never false-alarm.
+    # Restrict standing color masks to that left column and reject diffuse nebula blobs.
     h, w = bgr.shape[:2]
     badge_w = w if w <= 40 else min(w, max(28, min(42, int(w * 0.34))))
+    max_badge_dim = max(22, int(max(12, expected_row_height) * 1.25))
     badge_red = np.zeros_like(red_mask)
     badge_orange = np.zeros_like(orange_mask)
     badge_friendly = np.zeros_like(friendly_mask)
-    badge_red[:, :badge_w] = red_mask[:, :badge_w]
-    badge_orange[:, :badge_w] = orange_mask[:, :badge_w]
-    badge_friendly[:, :badge_w] = friendly_mask[:, :badge_w]
+    badge_red[:, :badge_w] = _filter_compact_badges(red_mask[:, :badge_w], max_dim=max_badge_dim)
+    badge_orange[:, :badge_w] = _filter_compact_badges(orange_mask[:, :badge_w], max_dim=max_badge_dim)
+    badge_friendly[:, :badge_w] = _filter_compact_badges(friendly_mask[:, :badge_w], max_dim=max_badge_dim)
 
     # Remove isolated single-pixel starfield/UI noise
     combined = cv2.bitwise_or(
@@ -162,29 +196,65 @@ def analyze_member_list_image(
             bands.append((y1, y2))
 
     result = MemberListAnalysis()
+    has_name_col = w > badge_w + 12
+    min_name_px = max(8, min(14, neutral_min_text_pixels // 2))
+    conf_thresh = max(0, min(100, int(min_confidence)))
+
     for idx, (y1, y2) in enumerate(bands):
         if idx < exclude_top_rows:
             continue
-        red_px = int(np.count_nonzero(badge_red[y1:y2, :badge_w]))
-        orange_px = int(np.count_nonzero(badge_orange[y1:y2, :badge_w]))
-        friendly_px = int(np.count_nonzero(badge_friendly[y1:y2, :badge_w]))
+        b_red = badge_red[y1:y2, :badge_w]
+        b_orange = badge_orange[y1:y2, :badge_w]
+        b_friendly = badge_friendly[y1:y2, :badge_w]
+        red_px = int(np.count_nonzero(b_red))
+        orange_px = int(np.count_nonzero(b_orange))
+        friendly_px = int(np.count_nonzero(b_friendly))
         text_px = int(np.count_nonzero(text_mask[y1:y2, :]))
+        name_text_px = int(np.count_nonzero(text_mask[y1:y2, badge_w:])) if has_name_col else text_px
 
         # Compare dominant standing color inside the left badge column
+        badge_mask = None
+        badge_px = 0
         if friendly_px >= min_standing_pixels and friendly_px >= max(red_px, orange_px):
-            cat = "friendly"
-            result.friendly_rows += 1
+            cat, badge_mask, badge_px = "friendly", b_friendly, friendly_px
         elif red_px >= min_standing_pixels and red_px >= orange_px:
-            cat = "red"
-            result.red_rows += 1
+            cat, badge_mask, badge_px = "red", b_red, red_px
         elif orange_px >= min_standing_pixels:
-            cat = "orange"
-            result.orange_rows += 1
+            cat, badge_mask, badge_px = "orange", b_orange, orange_px
         elif text_px >= neutral_min_text_pixels:
             cat = "neutral"
-            result.neutral_rows += 1
         else:
             continue
+
+        height_score = max(0.35, 1.0 - abs((y2 - y1) - row_h) / max(12.0, row_h * 1.3))
+        if badge_mask is not None:
+            badge_score = min(1.0, badge_px / max(12.0, min_standing_pixels * 2.2))
+            mean_sat = float(np.mean(s_chan[y1:y2, :badge_w][badge_mask > 0]))
+            sat_score = min(1.0, mean_sat / 200.0)
+            name_score = min(1.0, name_text_px / max(12.0, neutral_min_text_pixels * 1.1))
+            conf = 0.30 * badge_score + 0.25 * sat_score + 0.35 * name_score + 0.10 * height_score
+            if has_name_col and name_text_px < min_name_px:
+                conf *= 0.30
+        else:
+            text_score = min(1.0, text_px / max(18.0, neutral_min_text_pixels * 1.8))
+            t_slice = text_mask[y1:y2, :]
+            mean_sharp = float(np.mean(text_tophat[y1:y2, :][t_slice > 0])) if text_px > 0 else 0.0
+            sharp_score = min(1.0, mean_sharp / 110.0)
+            conf = 0.55 * text_score + 0.30 * sharp_score + 0.15 * height_score
+
+        conf = max(0.0, min(1.0, conf))
+        if int(round(conf * 100)) < conf_thresh:
+            result.filtered_low_conf_rows += 1
+            continue
+
+        if cat == "friendly":
+            result.friendly_rows += 1
+        elif cat == "red":
+            result.red_rows += 1
+        elif cat == "orange":
+            result.orange_rows += 1
+        else:
+            result.neutral_rows += 1
 
         result.rows.append(
             DetectedRow(
@@ -195,6 +265,7 @@ def analyze_member_list_image(
                 orange_px=orange_px,
                 friendly_px=friendly_px,
                 text_px=text_px,
+                confidence=conf,
             )
         )
 
@@ -214,6 +285,11 @@ def annotate_member_list_preview(bgr: np.ndarray, analysis: MemberListAnalysis) 
     for row in analysis.rows:
         color = colors.get(row.category, (200, 200, 200))
         cv2.rectangle(out, (1, row.y1), (max(2, w - 2), max(row.y1 + 1, row.y2 - 1)), color, 1)
+        if w >= 72 and (row.y2 - row.y1) >= 10:
+            pct = f"{int(round(row.confidence * 100))}%"
+            tx = max(4, w - 34)
+            ty = min(out.shape[0] - 2, max(row.y1 + 10, row.y2 - 3))
+            cv2.putText(out, pct, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.34, color, 1, cv2.LINE_AA)
     return out
 
 
@@ -586,12 +662,15 @@ class LocalVisionMonitor:
                     neutral_min_text_pixels=zone.neutral_min_text_pixels,
                     expected_row_height=zone.neutral_row_height,
                     exclude_top_rows=zone.neutral_exclude_top_rows,
+                    min_confidence=zone.min_confidence,
                 )
                 snap.red_rows = analysis.red_rows
                 snap.orange_rows = analysis.orange_rows
                 snap.neutral_rows = analysis.neutral_rows
                 snap.friendly_rows = analysis.friendly_rows
                 snap.total_detected_rows = analysis.total_rows
+                snap.confidence = analysis.threat_confidence or analysis.avg_confidence
+                snap.filtered_low_conf_rows = analysis.filtered_low_conf_rows
                 member_preview = annotate_member_list_preview(member_bgr, analysis)
 
             if header_img is not None:
@@ -688,6 +767,7 @@ class LocalVisionMonitor:
                         neutral_min_text_pixels=zone.neutral_min_text_pixels,
                         expected_row_height=zone.neutral_row_height,
                         exclude_top_rows=zone.neutral_exclude_top_rows,
+                        min_confidence=zone.min_confidence,
                     )
                     with self._lock:
                         self._last_member_sig[zone.id] = m_sig
@@ -698,6 +778,8 @@ class LocalVisionMonitor:
                 snap.neutral_rows = analysis.neutral_rows
                 snap.friendly_rows = analysis.friendly_rows
                 snap.total_detected_rows = analysis.total_rows
+                snap.confidence = analysis.threat_confidence or analysis.avg_confidence
+                snap.filtered_low_conf_rows = analysis.filtered_low_conf_rows
 
             if header_bgr is not None:
                 # Background-invariant binary foreground signature (ignores moving stars behind transparent UI)
