@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -94,6 +96,7 @@ from .styles import (
     THEME_PRESETS,
     build_stylesheet,
     get_theme_palette,
+    install_wheel_guard,
     make_smooth_font,
     normalize_theme_key,
 )
@@ -148,6 +151,34 @@ def create_sentinel_icon() -> QIcon:
 _create_sentinel_icon = create_sentinel_icon
 
 
+def create_paused_sentinel_icon() -> QIcon:
+    """Draw the sentinel radar icon with a prominent red pause badge overlay."""
+    base = create_sentinel_icon()
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        pix = base.pixmap(sz, sz)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = float(sz)
+        d = s * 0.48
+        bx, by = s - d - max(0.5, s * 0.02), s - d - max(0.5, s * 0.02)
+        p.setBrush(QColor("#dc2626"))
+        p.setPen(QPen(QColor("#fef2f2"), max(1.0, s * 0.045)))
+        p.drawEllipse(QRectF(bx, by, d, d))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        bw = max(1.2, d * 0.17)
+        bh = d * 0.48
+        by_bar = by + (d - bh) / 2.0
+        gap = d * 0.14
+        cx = bx + d / 2.0
+        p.drawRoundedRect(QRectF(cx - gap / 2.0 - bw, by_bar, bw, bh), bw * 0.3, bw * 0.3)
+        p.drawRoundedRect(QRectF(cx + gap / 2.0, by_bar, bw, bh), bw * 0.3, bw * 0.3)
+        p.end()
+        icon.addPixmap(pix)
+    return icon
+
+
 class MainWindow(QMainWindow):
     """Primary desktop interface with live dashboard, Local vision, Intel rules, and push center."""
 
@@ -168,15 +199,23 @@ class MainWindow(QMainWindow):
         self._mod_tabs: dict[str, QWidget] = {}
         self._tour_overlay: Optional[SpotlightTourOverlay] = None
         self._wizard_overlay: Optional[OnboardingWizard] = None
+        self._paused_since: Optional[float] = None
+        self._last_pause_remind_ts: float = 0.0
+        self._paused_timer = QTimer(self)
+        self._paused_timer.timeout.connect(self._on_paused_tick)
 
-        self.setWindowTitle(f"EVE-Sentinel v{__version__} · 欧服宁静双通道预警终端")
+        self._base_window_title = f"EVE-Sentinel v{__version__} · 欧服宁静双通道预警终端"
+        self.setWindowTitle(self._base_window_title)
         self.resize(1280, 820)
         self.setMinimumSize(980, 660)
         self._icon = create_sentinel_icon()
+        self._icon_paused = create_paused_sentinel_icon()
         self.setWindowIcon(self._icon)
         app_inst = QApplication.instance()
-        if app_inst is not None and app_inst.windowIcon().isNull():
-            app_inst.setWindowIcon(self._icon)
+        if app_inst is not None:
+            install_wheel_guard(app_inst)
+            if app_inst.windowIcon().isNull():
+                app_inst.setWindowIcon(self._icon)
         self.setStyleSheet(APP_STYLESHEET)
 
         self._build_ui()
@@ -290,6 +329,37 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(self.btn_save_all)
 
         main_layout.addLayout(top_bar)
+
+        # Prominent warning banner shown whenever monitoring is paused
+        self.paused_banner = QFrame()
+        self.paused_banner.setObjectName("pausedWarningBanner")
+        self.paused_banner.setStyleSheet(
+            "QFrame#pausedWarningBanner { "
+            "background-color: rgba(153, 27, 27, 0.92); "
+            "border: 1px solid #f87171; border-radius: 8px; }"
+        )
+        pb_row = QHBoxLayout(self.paused_banner)
+        pb_row.setContentsMargins(14, 8, 12, 8)
+        pb_row.setSpacing(12)
+        self.lbl_paused_banner = QLabel(
+            "⚠ 监控已暂停 — 当前不会检测红名、联盟报点与本地视觉进敌！"
+        )
+        self.lbl_paused_banner.setWordWrap(True)
+        self.lbl_paused_banner.setStyleSheet(
+            "color: #fef2f2; font-weight: 700; font-size: 13px; background: transparent; border: none;"
+        )
+        self.btn_resume_banner = QPushButton("▶ 立即恢复监控")
+        self.btn_resume_banner.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_resume_banner.setStyleSheet(
+            "QPushButton { background-color: #16a34a; color: #ffffff; "
+            "border: 1px solid #4ade80; border-radius: 6px; padding: 5px 14px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #15803d; }"
+        )
+        self.btn_resume_banner.clicked.connect(self._resume_monitoring)
+        pb_row.addWidget(self.lbl_paused_banner, 1)
+        pb_row.addWidget(self.btn_resume_banner)
+        self.paused_banner.setVisible(False)
+        main_layout.addWidget(self.paused_banner)
 
         # Tabs
         self.tabs = QTabWidget()
@@ -764,6 +834,12 @@ class MainWindow(QMainWindow):
         self.chk_tray_toast = QCheckBox("高危 / 紧急预警时弹出 Windows 右下角托盘横幅通知")
         self.chk_tray_toast.setChecked(cfg.show_tray_toast)
         wf.addRow("托盘横幅：", self.chk_tray_toast)
+
+        self.chk_pause_reminder = QCheckBox(
+            f"暂停监控超过 {cfg.pause_reminder_minutes} 分钟时，每 {cfg.pause_reminder_minutes} 分钟弹出一次托盘警告提醒（防忘记恢复）"
+        )
+        self.chk_pause_reminder.setChecked(cfg.pause_reminder_enabled)
+        wf.addRow("暂停提醒：", self.chk_pause_reminder)
         layout.addWidget(win_box)
 
         # 2. Starmap defaults
@@ -916,6 +992,8 @@ class MainWindow(QMainWindow):
         menu = QMenu()
         act_show = QAction("显示主界面", self)
         act_show.triggered.connect(self._restore_from_tray)
+        self.act_tray_toggle_run = QAction("暂停监控", self)
+        self.act_tray_toggle_run.triggered.connect(self._toggle_running)
         self.act_tray_guard = QAction("离席驻守（推送手机）", self)
         self.act_tray_guard.setCheckable(True)
         self.act_tray_guard.toggled.connect(self.btn_guard.setChecked)
@@ -924,6 +1002,7 @@ class MainWindow(QMainWindow):
         act_quit = QAction("彻底退出 EVE-Sentinel", self)
         act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_show)
+        menu.addAction(self.act_tray_toggle_run)
         menu.addAction(self.act_tray_guard)
         menu.addAction(act_mute)
         menu.addSeparator()
@@ -1071,6 +1150,8 @@ class MainWindow(QMainWindow):
             auto_start_monitoring=self.chk_auto_start.isChecked(),
             default_guard_mode=self.chk_def_guard.isChecked(),
             show_tray_toast=self.chk_tray_toast.isChecked(),
+            pause_reminder_enabled=self.chk_pause_reminder.isChecked(),
+            pause_reminder_minutes=self._controller.config.pause_reminder_minutes,
             auto_check_updates=self.chk_auto_update.isChecked(),
             update_repo=self.edit_update_repo.text().strip() or "Aliww2468/eve-sentinel",
             skipped_update_version=self._controller.config.skipped_update_version,
@@ -1700,10 +1781,60 @@ class MainWindow(QMainWindow):
             "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
         )
 
+    def _resume_monitoring(self) -> None:
+        if not self._controller.is_running:
+            self._controller.start_monitoring()
+
+    def _on_paused_tick(self) -> None:
+        if self._paused_since is None:
+            return
+        now = time.monotonic()
+        elapsed = max(0, int(now - self._paused_since))
+        mins, secs = divmod(elapsed, 60)
+        hours, mins = divmod(mins, 60)
+        dur = f"{hours} 时 {mins:02d} 分 {secs:02d} 秒" if hours else f"{mins:02d} 分 {secs:02d} 秒"
+        self.lbl_paused_banner.setText(
+            f"⚠ 监控已暂停（已暂停 {dur}）— 当前不会检测红名、联盟报点与本地视觉进敌！"
+        )
+        cfg = self._controller.config
+        if cfg.pause_reminder_enabled:
+            interval = max(60, int(cfg.pause_reminder_minutes) * 60)
+            if now - self._last_pause_remind_ts >= interval and hasattr(self, "tray"):
+                self._last_pause_remind_ts = now
+                self.tray.showMessage(
+                    "⚠ EVE-Sentinel 监控仍处于暂停状态！",
+                    f"已暂停 {dur}，当前不会触发红名、联盟报点或本地视觉预警，请记得恢复监控。",
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    6000,
+                )
+
     def _on_running_changed(self, running: bool) -> None:
         self.lbl_run_badge.setText("● 监控运行中" if running else "○ 监控已暂停")
         self._apply_run_badge_style(running)
         self.btn_toggle_run.setText("暂停监控" if running else "启动监控")
+        self.paused_banner.setVisible(not running)
+        self.setWindowTitle(
+            self._base_window_title if running else f"【监控已暂停】{self._base_window_title}"
+        )
+        cur_icon = self._icon if running else self._icon_paused
+        self.setWindowIcon(cur_icon)
+        if hasattr(self, "tray"):
+            self.tray.setIcon(cur_icon)
+            self.tray.setToolTip(
+                "EVE-Sentinel 欧服双通道预警" if running else "EVE-Sentinel（⚠ 监控已暂停！）"
+            )
+        if hasattr(self, "act_tray_toggle_run"):
+            self.act_tray_toggle_run.setText("暂停监控" if running else "▶ 恢复监控")
+        if running:
+            self._paused_timer.stop()
+            self._paused_since = None
+        else:
+            if self._paused_since is None:
+                self._paused_since = time.monotonic()
+                self._last_pause_remind_ts = self._paused_since
+            self._on_paused_tick()
+            if not self._paused_timer.isActive():
+                self._paused_timer.start(1000)
         self.starmap_view.set_running(running)
 
     def _on_mute_toggled(self, muted: bool) -> None:
@@ -1994,9 +2125,17 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.hide()
-        self.tray.showMessage(
-            "EVE-Sentinel 已最小化到托盘",
-            "仍在后台持续守护你的本地和联盟频道预警，双击托盘图标可恢复窗口。",
-            QSystemTrayIcon.MessageIcon.Information,
-            3000,
-        )
+        if self._controller.is_running:
+            self.tray.showMessage(
+                "EVE-Sentinel 已最小化到托盘",
+                "仍在后台持续守护你的本地和联盟频道预警，双击托盘图标可恢复窗口。",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+        else:
+            self.tray.showMessage(
+                "⚠ 监控当前处于暂停状态！",
+                "软件已最小化到托盘，但预警监控未开启，请及时恢复以免漏报！",
+                QSystemTrayIcon.MessageIcon.Warning,
+                6000,
+            )

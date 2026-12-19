@@ -330,6 +330,8 @@ class AppConfig:
     auto_start_monitoring: bool = True
     default_guard_mode: bool = False
     show_tray_toast: bool = True
+    pause_reminder_enabled: bool = False
+    pause_reminder_minutes: int = 5
     auto_check_updates: bool = True
     update_repo: str = "Aliww2468/eve-sentinel"
     skipped_update_version: str = ""
@@ -386,6 +388,8 @@ class AppConfig:
             "auto_start_monitoring": self.auto_start_monitoring,
             "default_guard_mode": self.default_guard_mode,
             "show_tray_toast": self.show_tray_toast,
+            "pause_reminder_enabled": self.pause_reminder_enabled,
+            "pause_reminder_minutes": self.pause_reminder_minutes,
             "auto_check_updates": self.auto_check_updates,
             "update_repo": self.update_repo,
             "skipped_update_version": self.skipped_update_version,
@@ -452,6 +456,8 @@ class AppConfig:
             auto_start_monitoring=bool(data.get("auto_start_monitoring", True)),
             default_guard_mode=bool(data.get("default_guard_mode", False)),
             show_tray_toast=bool(data.get("show_tray_toast", True)),
+            pause_reminder_enabled=bool(data.get("pause_reminder_enabled", False)),
+            pause_reminder_minutes=max(1, int(data.get("pause_reminder_minutes", 5))),
             auto_check_updates=bool(data.get("auto_check_updates", True)),
             update_repo=str(data.get("update_repo") or "Aliww2468/eve-sentinel").strip()
             or "Aliww2468/eve-sentinel",

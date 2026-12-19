@@ -1062,3 +1062,95 @@ def test_close_event_quits_loop_single_instance_wakes_and_iss_taskkill(tmp_path)
     finally:
         app.setQuitOnLastWindowClosed(prev_quit_last)
         ctrl.shutdown()
+
+
+def test_global_wheel_guard_blocks_combo_and_spinbox() -> None:
+    import os
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QSpinBox
+    from eve_sentinel.ui.styles import install_wheel_guard
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    flt = install_wheel_guard(app)
+    assert install_wheel_guard(app) is flt
+
+    combo = QComboBox()
+    combo.addItems(["A", "B", "C"])
+    combo.setCurrentIndex(1)
+    spin = QSpinBox()
+    spin.setRange(0, 100)
+    spin.setValue(42)
+    dspin = QDoubleSpinBox()
+    dspin.setRange(0.0, 10.0)
+    dspin.setValue(2.5)
+
+    def _send_wheel(w) -> None:
+        ev = QWheelEvent(
+            QPointF(5, 5),
+            QPointF(5, 5),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        app.sendEvent(w, ev)
+
+    _send_wheel(combo)
+    _send_wheel(spin)
+    _send_wheel(dspin)
+
+    assert combo.currentIndex() == 1
+    assert spin.value() == 42
+    assert dspin.value() == 2.5
+
+
+def test_paused_monitoring_visual_warnings_and_optional_reminder(tmp_path: Path) -> None:
+    import os
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.config import AppConfig, load_config, save_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.main_window import MainWindow
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+
+    cfg = AppConfig(log_dir=str(tmp_path))
+    assert cfg.pause_reminder_enabled is False
+    cfg.pause_reminder_enabled = True
+    cfg_path = tmp_path / "config.json"
+    save_config(cfg, path=cfg_path)
+    loaded = load_config(path=cfg_path)
+    assert loaded.pause_reminder_enabled is True
+    assert loaded.pause_reminder_minutes == 5
+
+    loaded.audio.enabled = False
+    ctrl = SentinelController(
+        config=loaded,
+        config_path=cfg_path,
+        mods_dir=tmp_path / "mods",
+        mod_configs_dir=tmp_path / "mod_configs",
+    )
+    win = MainWindow(ctrl)
+    try:
+        win.resize(1100, 720)
+        win._on_running_changed(False)
+        app.processEvents()
+        assert not win.paused_banner.isHidden()
+        assert "【监控已暂停】" in win.windowTitle()
+        assert win.starmap_view._running is False
+        assert win.chk_pause_reminder.isChecked() is True
+        pix = win.starmap_view.grab()
+        assert not pix.isNull() and pix.width() > 0
+
+        win._on_running_changed(True)
+        app.processEvents()
+        assert win.paused_banner.isHidden()
+        assert "【监控已暂停】" not in win.windowTitle()
+        assert win.starmap_view._running is True
+    finally:
+        win.close()
+        ctrl.shutdown()

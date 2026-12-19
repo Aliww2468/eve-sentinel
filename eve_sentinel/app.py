@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from .core.controller import SentinelController
 from .ui.main_window import MainWindow, create_sentinel_icon
-from .ui.styles import make_smooth_font
+from .ui.styles import install_wheel_guard, make_smooth_font
 
 INSTANCE_SERVER_NAME = "EVE_Sentinel_SingleInstance_v1"
 
@@ -114,6 +114,7 @@ def main() -> int:
     )
     app = QApplication(sys.argv)
     app.setApplicationName("EVE-Sentinel")
+    install_wheel_guard(app)
 
     if _try_wake_existing_instance():
         return 0

@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QSlider
 
 LEGACY_THEME_ALIASES: dict[str, str] = {
     "modern": "obsidian_white",
@@ -848,3 +849,26 @@ QToolTip {{
 
 
 APP_STYLESHEET = build_stylesheet()
+
+
+class NoWheelChangeFilter(QObject):
+    """Block mouse-wheel value changes on combos/spinboxes/sliders so scrolling stays safe."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel and isinstance(
+            watched, (QComboBox, QAbstractSpinBox, QSlider)
+        ):
+            event.ignore()
+            return True
+        return False
+
+
+def install_wheel_guard(app: QApplication) -> NoWheelChangeFilter:
+    """Idempotently install the global NoWheelChangeFilter onto QApplication."""
+    existing = getattr(app, "_eve_wheel_guard_filter", None)
+    if isinstance(existing, NoWheelChangeFilter):
+        return existing
+    flt = NoWheelChangeFilter(app)
+    app.installEventFilter(flt)
+    app._eve_wheel_guard_filter = flt  # type: ignore[attr-defined]
+    return flt

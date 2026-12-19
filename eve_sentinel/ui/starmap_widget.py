@@ -1031,6 +1031,8 @@ class TacticalStarmapWidget(QWidget):
         self._paint_hud_selected(p, now)
         self._paint_legend(p)
         self._paint_critical_flash(p, now, pulse)
+        if not self._running:
+            self._paint_paused_watermark(p)
         p.end()
 
         # Keep the graph below the HUD cards when they overlap horizontally
@@ -1042,6 +1044,37 @@ class TacticalStarmapWidget(QWidget):
         if abs(reserved - self._hud_reserved_top) > 2:
             self._hud_reserved_top = reserved
             self.update()
+
+    def _paint_paused_watermark(self, p: QPainter) -> None:
+        w, h = self.width(), self.height()
+        if w < 120 or h < 80:
+            return
+        p.save()
+        p.fillRect(QRectF(0, 0, w, h), QColor(24, 8, 10, 48))
+        p.translate(w / 2.0, h / 2.0)
+        p.rotate(-14.0)
+
+        main_px = max(26, min(58, w // 14))
+        main_font = make_smooth_font(self._ui_font_family, main_px, QFont.Weight.Bold)
+        main_font.setItalic(True)
+        p.setFont(main_font)
+        p.setPen(QColor(248, 113, 113, 110))
+        p.drawText(
+            QRectF(-w * 0.6, -main_px * 1.1, w * 1.2, main_px * 1.4),
+            Qt.AlignmentFlag.AlignCenter,
+            "监控已暂停",
+        )
+
+        sub_px = max(12, min(18, main_px // 3))
+        sub_font = make_smooth_font(self._ui_font_family, sub_px, QFont.Weight.DemiBold)
+        p.setFont(sub_font)
+        p.setPen(QColor(251, 191, 36, 165))
+        p.drawText(
+            QRectF(-w * 0.6, main_px * 0.35, w * 1.2, sub_px * 2.0),
+            Qt.AlignmentFlag.AlignCenter,
+            "PAUSED · 预警已停止，请点击顶部「立即恢复监控」",
+        )
+        p.restore()
 
     def _paint_background(self, p: QPainter) -> None:
         w, h = self.width(), self.height()
