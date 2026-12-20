@@ -411,3 +411,27 @@ def test_local_vision_confidence_filters_semitransparent_space_nebula_and_glow()
     res_hostile = analyze_member_list_image(img, min_confidence=65)
     assert (res_hostile.red_rows, res_hostile.orange_rows, res_hostile.neutral_rows, res_hostile.friendly_rows) == (1, 0, 0, 2)
     assert res_hostile.threat_confidence >= 70
+
+
+def test_window_capture_filters_eve_o_preview_thumbnails() -> None:
+    from eve_sentinel.core.window_capture import (
+        WindowInfo,
+        _filter_and_sort_capture_windows,
+        _select_best_window,
+    )
+
+    raw = [
+        WindowInfo(hwnd=1, title="EVE - alww2468", width=267, height=150, class_name="Avalonia-abc"),
+        WindowInfo(hwnd=2, title="EVE-O Preview overlay", width=267, height=150, class_name="Avalonia-def"),
+        WindowInfo(hwnd=3, title="NVIDIA GeForce Overlay", width=1920, height=1080, class_name="CEF-OSC-WIDGET"),
+        WindowInfo(hwnd=4, title="EVE - alww2468", width=2576, height=1408, class_name="trinityWindow"),
+        WindowInfo(hwnd=5, title="EVE - alww2444", width=267, height=150, class_name="WindowsForms10.Window.8"),
+        WindowInfo(hwnd=6, title="EVE - alww2444", width=1920, height=1080, class_name="triuiScreen"),
+    ]
+    filtered = _filter_and_sort_capture_windows(raw)
+    assert [(w.title, w.width, w.height, w.class_name) for w in filtered] == [
+        ("EVE - alww2444", 1920, 1080, "triuiScreen"),
+        ("EVE - alww2468", 2576, 1408, "trinityWindow"),
+    ]
+    best = _select_best_window(raw, "EVE - alww2468")
+    assert best is not None and best.hwnd == 4 and best.width == 2576

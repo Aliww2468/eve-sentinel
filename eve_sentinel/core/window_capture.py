@@ -25,6 +25,15 @@ class WindowInfo:
     width: int
     height: int
     minimized: bool = False
+    class_name: str = ""
+
+    @property
+    def is_eve_client(self) -> bool:
+        return self.class_name.lower() in ("triuiscreen", "trinitywindow")
+
+    @property
+    def area(self) -> int:
+        return max(0, self.width) * max(0, self.height)
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -54,8 +63,84 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
+_OVERLAY_TITLE_HINTS = (
+    "eve-o preview",
+    "nvidia geforce overlay",
+)
+
+
+def _is_eve_title(title: str) -> bool:
+    tl = title.lower()
+    return tl.startswith("eve -") or tl == "eve" or "星战前夜" in title
+
+
+def _filter_and_sort_capture_windows(
+    raw: list[WindowInfo], exclude_self_title: str = "EVE-Sentinel"
+) -> list[WindowInfo]:
+    """Filter overlay/thumbnail duplicates (e.g. EVE-O Preview) and rank real EVE clients first."""
+    excl = (exclude_self_title or "").lower()
+    cleaned: list[WindowInfo] = []
+    for info in raw:
+        tl = info.title.lower()
+        if not info.title:
+            continue
+        if excl and excl in tl:
+            continue
+        if any(hint in tl for hint in _OVERLAY_TITLE_HINTS):
+            continue
+        cleaned.append(info)
+
+    real_eve_titles = {w.title.lower() for w in cleaned if w.is_eve_client}
+    filtered = [
+        w
+        for w in cleaned
+        if w.is_eve_client or w.title.lower() not in real_eve_titles
+    ]
+
+    filtered.sort(
+        key=lambda w: (
+            0 if w.is_eve_client else (1 if _is_eve_title(w.title) else 2),
+            w.title.lower(),
+            0 if not w.minimized else 1,
+            -w.area,
+        )
+    )
+    return filtered
+
+
+def _select_best_window(
+    windows: list[WindowInfo], title_pattern: str, fallback_char: str = ""
+) -> Optional[WindowInfo]:
+    """Pick the best matching window (real EVE client > non-minimized > largest area)."""
+    if not windows:
+        return None
+
+    def _rank(w: WindowInfo) -> tuple[int, int, int]:
+        return (0 if w.is_eve_client else 1, 0 if not w.minimized else 1, -w.area)
+
+    pat = (title_pattern or "").strip().lower()
+    if pat:
+        exact = [w for w in windows if w.title.lower() == pat]
+        if exact:
+            return min(exact, key=_rank)
+        partial = [w for w in windows if pat in w.title.lower()]
+        if partial:
+            return min(partial, key=_rank)
+
+    char_clean = (fallback_char or "").strip().lower()
+    if char_clean:
+        eve_exact = f"eve - {char_clean}"
+        exact = [w for w in windows if w.title.lower() == eve_exact]
+        if exact:
+            return min(exact, key=_rank)
+        partial = [w for w in windows if char_clean in w.title.lower()]
+        if partial:
+            return min(partial, key=_rank)
+    return None
+
+
 def list_capture_windows(exclude_self_title: str = "EVE-Sentinel") -> list[WindowInfo]:
-    """List visible top-level desktop windows with EVE Online clients sorted first."""
+    """List visible top-level desktop windows with real EVE Online clients sorted first."""
     if not _is_windows():
         return []
 
@@ -74,8 +159,6 @@ def list_capture_windows(exclude_self_title: str = "EVE-Sentinel") -> list[Windo
         title = buf.value.strip()
         if not title:
             return True
-        if exclude_self_title and exclude_self_title.lower() in title.lower():
-            return True
         minimized = bool(user32.IsIconic(hwnd))
         rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -84,47 +167,30 @@ def list_capture_windows(exclude_self_title: str = "EVE-Sentinel") -> list[Windo
         h = max(0, rect.bottom - rect.top)
         if not minimized and (w < 80 or h < 80):
             return True
-        results.append(WindowInfo(hwnd=int(hwnd), title=title, width=w, height=h, minimized=minimized))
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        cls_name = cls_buf.value.strip()
+        results.append(
+            WindowInfo(
+                hwnd=int(hwnd),
+                title=title,
+                width=w,
+                height=h,
+                minimized=minimized,
+                class_name=cls_name,
+            )
+        )
         return True
 
     user32.EnumWindows(enum_proc_t(_cb), 0)
-
-    def _sort_key(info: WindowInfo) -> tuple[int, str]:
-        tl = info.title.lower()
-        is_eve = tl.startswith("eve -") or tl == "eve" or "星战前夜" in info.title
-        return (0 if is_eve else 1, tl)
-
-    results.sort(key=_sort_key)
-    return results
+    return _filter_and_sort_capture_windows(results, exclude_self_title=exclude_self_title)
 
 
 def find_window_by_title(
     title_pattern: str, fallback_char: str = ""
 ) -> Optional[WindowInfo]:
-    """Find a live window by exact or substring title match (with optional character fallback)."""
-    windows = list_capture_windows()
-    if not windows:
-        return None
-
-    pat = (title_pattern or "").strip().lower()
-    if pat:
-        for w in windows:
-            if w.title.lower() == pat:
-                return w
-        for w in windows:
-            if pat in w.title.lower():
-                return w
-
-    char_clean = (fallback_char or "").strip().lower()
-    if char_clean:
-        eve_exact = f"eve - {char_clean}"
-        for w in windows:
-            if w.title.lower() == eve_exact:
-                return w
-        for w in windows:
-            if char_clean in w.title.lower():
-                return w
-    return None
+    """Find a live window by exact or substring title match (prefers real EVE client)."""
+    return _select_best_window(list_capture_windows(), title_pattern, fallback_char=fallback_char)
 
 
 def extract_eve_character_from_title(title: str) -> str:
@@ -160,6 +226,17 @@ def window_matches_pattern(hwnd: int, title_pattern: str, fallback_char: str = "
     title = get_window_title(hwnd).lower()
     if not title:
         return False
+    if _is_eve_title(title):
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        cls_name = cls_buf.value.strip().lower()
+        if cls_name not in ("triuiscreen", "trinitywindow") and not user32.IsIconic(hwnd):
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                w = max(0, rect.right - rect.left)
+                h = max(0, rect.bottom - rect.top)
+                if w < 400 or h < 300:
+                    return False
     pat = (title_pattern or "").strip().lower()
     if pat:
         return pat in title
