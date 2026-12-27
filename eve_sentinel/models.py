@@ -210,6 +210,7 @@ class LocalVisionSnapshot:
     previous_header_count: Optional[int] = None
     confidence: int = 0
     filtered_low_conf_rows: int = 0
+    hostile_names: list[str] = field(default_factory=list)
     error: str = ""
 
     @property

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from difflib import SequenceMatcher
+import re
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from ..config import AppConfig
 from ..models import (
@@ -28,12 +30,48 @@ class _CooldownRecord:
     last_metric: int  # e.g., jumps (smaller = worse) or count (larger = worse)
 
 
+_NAME_STRIP_RE = re.compile(r"[\s\[\]()（）]+")
+
+
+def _normalize_hostile_name(name: str) -> str:
+    return _NAME_STRIP_RE.sub("", (name or "").strip().lower())
+
+
+def _find_matching_seen_name(
+    norm: str, seen: dict[str, float], now: float, ttl_sec: float
+) -> Optional[str]:
+    if not norm:
+        return None
+    for k in [k for k, ts in seen.items() if (now - ts) >= ttl_sec]:
+        seen.pop(k, None)
+    if norm in seen:
+        return norm
+    if len(norm) >= 4:
+        best_key: Optional[str] = None
+        best_ratio = 0.0
+        for k in seen:
+            if len(k) < 4:
+                continue
+            ratio = SequenceMatcher(None, norm, k).ratio()
+            if ratio >= 0.78 and ratio > best_ratio:
+                best_ratio = ratio
+                best_key = k
+        return best_key
+    return None
+
+
 class AlertEngine:
     """Converts raw Chatlog Intel and Local vision snapshots into graded AlertEvents."""
 
-    def __init__(self, config: AppConfig, starmap: StarMap) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        starmap: StarMap,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.config = config
         self.starmap = starmap
+        self._clock = clock
         self._lock = threading.Lock()
         self._locations: dict[str, CharacterLocation] = {}
         self._gate_jump_until: dict[str, float] = {}  # character_name.lower() -> monotonic deadline
@@ -41,7 +79,9 @@ class AlertEngine:
         self._cooldowns: dict[str, _CooldownRecord] = {}
         self._zone_confirm_streak: dict[str, int] = {}
         self._zone_clear_streak: dict[str, int] = {}
+        self._zone_clean_since: dict[str, float] = {}
         self._zone_active_threat: dict[str, tuple[int, int, int]] = {}  # zone_id -> (red, orange, neutral)
+        self._zone_seen_names: dict[str, dict[str, float]] = {}  # zone_id -> {norm_name: last_seen_mono}
         self._zone_char_map: dict[str, str] = {}  # zone_id -> character_name.lower()
         self._intel_active_threats: dict[str, tuple[float, AlertSeverity, int]] = {}  # sys -> (ts, sev, cnt)
         self._last_system_by_speaker: dict[tuple[str, str], tuple[float, int]] = {}
@@ -57,13 +97,15 @@ class AlertEngine:
             if not is_initial and prev is not None and prev.system_name != loc.system_name:
                 grace = max(0, self.config.gate_jump_grace_seconds)
                 if grace > 0:
-                    deadline = time.monotonic() + grace
+                    deadline = self._clock() + grace
                     self._gate_jump_until[loc.character_name.lower()] = deadline
                     self._global_gate_jump_until = max(self._global_gate_jump_until, deadline)
                 cname_low = loc.character_name.lower()
                 for zid, zchar in list(self._zone_char_map.items()):
                     if zchar == cname_low:
                         self._zone_active_threat.pop(zid, None)
+                        self._zone_seen_names.pop(zid, None)
+                        self._zone_clean_since.pop(zid, None)
                         self._zone_clear_streak.pop(zid, None)
                         self._zone_confirm_streak.pop(zid, None)
                         self._cooldowns.pop(f"local_vision:{zid}", None)
@@ -73,7 +115,7 @@ class AlertEngine:
             return list(self._locations.values())
 
     def is_in_gate_jump_grace(self, character_name: str = "") -> bool:
-        now = time.monotonic()
+        now = self._clock()
         with self._lock:
             if character_name:
                 deadline = self._gate_jump_until.get(character_name.lower(), 0.0)
@@ -308,16 +350,26 @@ class AlertEngine:
             threat_score += max(1, snapshot.header_count)
 
         if not reasons:
+            now = self._clock()
             self._zone_confirm_streak[zone.id] = 0
             clean_streak = self._zone_clear_streak.get(zone.id, 0) + 1
             self._zone_clear_streak[zone.id] = clean_streak
-            if clean_streak >= max(2, zone.confirm_frames):
-                with self._lock:
+            with self._lock:
+                cfg = self.config
+                if cfg.dedup_hostile_once:
+                    # 防止切界面/开星图/窗口短暂遮挡误重置已响应红名锁存
+                    clean_since = self._zone_clean_since.setdefault(zone.id, now)
+                    clean_reset_sec = max(15.0, float(cfg.cooldown_seconds))
+                    if (now - clean_since) >= clean_reset_sec:
+                        self._zone_active_threat.pop(zone.id, None)
+                        self._cooldowns.pop(f"local_vision:{zone.id}", None)
+                elif clean_streak >= max(2, zone.confirm_frames):
                     self._zone_active_threat.pop(zone.id, None)
                     self._cooldowns.pop(f"local_vision:{zone.id}", None)
             return None
 
         self._zone_clear_streak[zone.id] = 0
+        self._zone_clean_since.pop(zone.id, None)
         # Consecutive-frame confirmation to filter single-frame UI flicker
         streak = self._zone_confirm_streak.get(zone.id, 0) + 1
         self._zone_confirm_streak[zone.id] = streak
@@ -333,35 +385,68 @@ class AlertEngine:
 
         cooldown_key = f"local_vision:{zone.id}"
         severity = AlertSeverity.CRITICAL
+        new_hostile_names: list[str] = []
         if cfg.dedup_hostile_once:
+            now = self._clock()
+            ttl_sec = max(60.0, float(cfg.threat_ttl_minutes) * 60.0)
             cur_threat = (
                 snapshot.red_rows if zone.detect_red else 0,
                 snapshot.orange_rows if zone.detect_orange else 0,
                 effective_neutrals if zone.detect_neutral else 0,
             )
-            count_jump = bool(zone.detect_count_increase and snapshot.count_increased)
+            raw_names = [str(n).strip() for n in (snapshot.hostile_names or []) if str(n).strip()]
+            only_count_trigger = (
+                cur_threat == (0, 0, 0)
+                and bool(zone.detect_count_increase and snapshot.count_increased)
+            )
             with self._lock:
-                prev_threat = self._zone_active_threat.get(zone.id)
-                if prev_threat is None:
-                    self._zone_active_threat[zone.id] = cur_threat
-                else:
-                    escalated = (
-                        cur_threat[0] > prev_threat[0]
-                        or cur_threat[1] > prev_threat[1]
-                        or cur_threat[2] > prev_threat[2]
-                        or count_jump
-                    )
-                    if not escalated:
+                if raw_names:
+                    seen_map = self._zone_seen_names.setdefault(zone.id, {})
+                    for raw_n in raw_names:
+                        norm_n = _normalize_hostile_name(raw_n)
+                        if not norm_n:
+                            continue
+                        matched = _find_matching_seen_name(norm_n, seen_map, now, ttl_sec)
+                        if matched is not None:
+                            seen_map[matched] = now
+                        else:
+                            seen_map[norm_n] = now
+                            new_hostile_names.append(raw_n)
+                    if not new_hostile_names:
                         return None
-                    self._zone_active_threat[zone.id] = (
-                        max(prev_threat[0], cur_threat[0]),
-                        max(prev_threat[1], cur_threat[1]),
-                        max(prev_threat[2], cur_threat[2]),
-                    )
+                    prev_threat = self._zone_active_threat.get(zone.id)
+                    if prev_threat is None:
+                        self._zone_active_threat[zone.id] = cur_threat
+                    else:
+                        self._zone_active_threat[zone.id] = (
+                            max(prev_threat[0], cur_threat[0]),
+                            max(prev_threat[1], cur_threat[1]),
+                            max(prev_threat[2], cur_threat[2]),
+                        )
+                else:
+                    prev_threat = self._zone_active_threat.get(zone.id)
+                    if prev_threat is None:
+                        self._zone_active_threat[zone.id] = cur_threat
+                    else:
+                        escalated = (
+                            cur_threat[0] > prev_threat[0]
+                            or cur_threat[1] > prev_threat[1]
+                            or cur_threat[2] > prev_threat[2]
+                            or only_count_trigger
+                        )
+                        if not escalated:
+                            return None
+                        self._zone_active_threat[zone.id] = (
+                            max(prev_threat[0], cur_threat[0]),
+                            max(prev_threat[1], cur_threat[1]),
+                            max(prev_threat[2], cur_threat[2]),
+                        )
         elif not self._allow_by_cooldown(cooldown_key, severity, threat_score, cfg.cooldown_seconds):
             return None
 
         reason_str = "，".join(reasons)
+        if new_hostile_names:
+            reason_str += f"（{'、'.join(new_hostile_names[:3])}）"
         sys_prefix = f" @ {char_sys}" if char_sys else ""
         title = f"[本地视觉] {zone.name}{sys_prefix}：{reason_str}"
         details = [

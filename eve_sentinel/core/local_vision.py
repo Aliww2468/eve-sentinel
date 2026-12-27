@@ -339,6 +339,7 @@ class HeaderCountOCR:
         self._init_error: Optional[str] = None
         self._lock = threading.Lock()
         self._cache: OrderedDict[bytes, tuple[Optional[int], str]] = OrderedDict()
+        self._text_cache: OrderedDict[bytes, str] = OrderedDict()
 
     def _ensure_rec_engine(self) -> None:
         if self._rec_direct is not None or self._rec_ocr is not None or self._init_error is not None:
@@ -475,6 +476,36 @@ class HeaderCountOCR:
                 while len(self._cache) > self.MAX_CACHE_ENTRIES:
                     self._cache.popitem(last=False)
         return count, text
+
+    def read_line_text(self, bgr: np.ndarray) -> str:
+        """Recognize a single pilot-name line using rec-only ONNX + binary glyph caching."""
+        if bgr is None or getattr(bgr, "size", 0) == 0 or bgr.shape[0] < 6 or bgr.shape[1] < 10:
+            return ""
+        sig, mask = compute_header_signature(bgr)
+        if sig == b"\x00":
+            return ""
+        with self._lock:
+            cached = self._text_cache.get(sig)
+            if cached is not None:
+                self._text_cache.move_to_end(sig)
+                return cached
+        tight_crop = self._build_tight_text_crop(mask)
+        if tight_crop is None:
+            return ""
+        self._ensure_rec_engine()
+        if self._rec_direct is None and self._rec_ocr is None:
+            return ""
+        text = self._run_rec_only(tight_crop).strip()
+        if not text:
+            gray_crop = self._build_gray_text_crop(bgr, mask)
+            if gray_crop is not None:
+                text = self._run_rec_only(gray_crop).strip()
+        if text:
+            with self._lock:
+                self._text_cache[sig] = text
+                while len(self._text_cache) > 128:
+                    self._text_cache.popitem(last=False)
+        return text
 
     def _run_direct_rec_text(self, img: np.ndarray) -> str:
         try:
@@ -671,6 +702,31 @@ class LocalVisionMonitor:
                 snap.total_detected_rows = analysis.total_rows
                 snap.confidence = analysis.threat_confidence or analysis.avg_confidence
                 snap.filtered_low_conf_rows = analysis.filtered_low_conf_rows
+                want_red = bool(zone.detect_red and analysis.red_rows > 0)
+                want_orange = bool(zone.detect_orange and analysis.orange_rows > 0)
+                if want_red or want_orange:
+                    h_img, w_img = member_bgr.shape[:2]
+                    badge_w = w_img if w_img <= 40 else min(w_img, max(28, min(42, int(w_img * 0.34))))
+                    if w_img > badge_w + 12:
+                        names: list[str] = []
+                        seen_l: set[str] = set()
+                        for row in analysis.rows:
+                            if row.category == "red" and not want_red:
+                                continue
+                            if row.category == "orange" and not want_orange:
+                                continue
+                            if row.category not in ("red", "orange"):
+                                continue
+                            ry1 = max(0, row.y1 - 2)
+                            ry2 = min(h_img, row.y2 + 2)
+                            name_crop = member_bgr[ry1:ry2, badge_w:]
+                            txt = self._ocr.read_line_text(name_crop).strip()
+                            if txt and txt.lower() not in seen_l:
+                                seen_l.add(txt.lower())
+                                names.append(txt)
+                                if len(names) >= 8:
+                                    break
+                        snap.hostile_names = names
                 member_preview = annotate_member_list_preview(member_bgr, analysis)
 
             if header_img is not None:
@@ -780,6 +836,31 @@ class LocalVisionMonitor:
                 snap.total_detected_rows = analysis.total_rows
                 snap.confidence = analysis.threat_confidence or analysis.avg_confidence
                 snap.filtered_low_conf_rows = analysis.filtered_low_conf_rows
+                want_red = bool(zone.detect_red and analysis.red_rows > 0)
+                want_orange = bool(zone.detect_orange and analysis.orange_rows > 0)
+                if want_red or want_orange:
+                    h_img, w_img = bgr.shape[:2]
+                    badge_w = w_img if w_img <= 40 else min(w_img, max(28, min(42, int(w_img * 0.34))))
+                    if w_img > badge_w + 12:
+                        names: list[str] = []
+                        seen_l: set[str] = set()
+                        for row in analysis.rows:
+                            if row.category == "red" and not want_red:
+                                continue
+                            if row.category == "orange" and not want_orange:
+                                continue
+                            if row.category not in ("red", "orange"):
+                                continue
+                            ry1 = max(0, row.y1 - 2)
+                            ry2 = min(h_img, row.y2 + 2)
+                            name_crop = bgr[ry1:ry2, badge_w:]
+                            txt = self._ocr.read_line_text(name_crop).strip()
+                            if txt and txt.lower() not in seen_l:
+                                seen_l.add(txt.lower())
+                                names.append(txt)
+                                if len(names) >= 8:
+                                    break
+                        snap.hostile_names = names
 
             if header_bgr is not None:
                 # Background-invariant binary foreground signature (ignores moving stars behind transparent UI)
