@@ -353,6 +353,7 @@ class AppConfig:
     default_self_neutral_offset: int = 1
     default_confirm_frames: int = 2
     cooldown_seconds: int = 30
+    dedup_hostile_once: bool = True
     gate_jump_grace_seconds: int = 4
     vision_interval_ms: int = 650
     ignored_keywords: list[str] = field(
@@ -361,6 +362,7 @@ class AppConfig:
     whitelist_speakers: list[str] = field(default_factory=list)
     local_zones: list[LocalWatchZone] = field(default_factory=list)
     enabled_mods: list[str] = field(default_factory=list)
+    tab_order: list[str] = field(default_factory=list)
     gamelog_dir: str = ""  # empty = auto-derive sibling `Gamelogs` next to `log_dir`
     audio: AudioConfig = field(default_factory=AudioConfig)
     notifiers: NotifiersConfig = field(default_factory=NotifiersConfig)
@@ -411,12 +413,14 @@ class AppConfig:
             "default_self_neutral_offset": self.default_self_neutral_offset,
             "default_confirm_frames": self.default_confirm_frames,
             "cooldown_seconds": self.cooldown_seconds,
+            "dedup_hostile_once": self.dedup_hostile_once,
             "gate_jump_grace_seconds": self.gate_jump_grace_seconds,
             "vision_interval_ms": self.vision_interval_ms,
             "ignored_keywords": list(self.ignored_keywords),
             "whitelist_speakers": list(self.whitelist_speakers),
             "local_zones": [z.to_dict() for z in self.local_zones],
             "enabled_mods": list(self.enabled_mods),
+            "tab_order": list(self.tab_order),
             "gamelog_dir": self.gamelog_dir,
             "audio": asdict(self.audio),
             "notifiers": {
@@ -486,6 +490,7 @@ class AppConfig:
             default_self_neutral_offset=max(0, min(5, int(data.get("default_self_neutral_offset", 1)))),
             default_confirm_frames=max(1, min(6, int(data.get("default_confirm_frames", 2)))),
             cooldown_seconds=max(0, int(data.get("cooldown_seconds", 30))),
+            dedup_hostile_once=bool(data.get("dedup_hostile_once", True)),
             gate_jump_grace_seconds=max(0, int(data.get("gate_jump_grace_seconds", 4))),
             vision_interval_ms=max(200, int(data.get("vision_interval_ms", 650))),
             ignored_keywords=list(
@@ -498,6 +503,7 @@ class AppConfig:
                 if isinstance(item, dict)
             ],
             enabled_mods=[str(m).strip() for m in (data.get("enabled_mods") or []) if str(m).strip()],
+            tab_order=[str(t).strip() for t in (data.get("tab_order") or []) if str(t).strip()],
             gamelog_dir=str(data.get("gamelog_dir") or "").strip(),
             audio=_load_dc(AudioConfig, audio_raw),
             notifiers=NotifiersConfig(

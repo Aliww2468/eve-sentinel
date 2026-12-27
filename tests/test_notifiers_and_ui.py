@@ -1154,3 +1154,85 @@ def test_paused_monitoring_visual_warnings_and_optional_reminder(tmp_path: Path)
     finally:
         win.close()
         ctrl.shutdown()
+
+
+
+def test_movable_tabs_persistence_with_mod_tab_and_reset(tmp_path: Path) -> None:
+    import os
+    from PySide6.QtWidgets import QApplication
+    from eve_sentinel.config import AppConfig, load_config
+    from eve_sentinel.core.controller import SentinelController
+    from eve_sentinel.ui.main_window import MainWindow
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+
+    mods_dir = tmp_path / "mods"
+    mods_dir.mkdir()
+    (mods_dir / "order_tab_mod.py").write_text(
+        '''
+from PySide6.QtWidgets import QLabel
+from eve_sentinel.mods import ModContext, SentinelMod
+
+MOD_META = {"id": "order_tab_mod", "name": "顺序测试", "version": "1.0.0"}
+
+class OrderTabMod(SentinelMod):
+    def create_tab_widget(self, ctx: ModContext, parent=None):
+        return QLabel("mod tab", parent)
+''',
+        encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(log_dir=str(tmp_path / "Chatlogs"), auto_start_monitoring=False)
+    cfg.audio.enabled = False
+    ctrl = SentinelController(
+        config=cfg, config_path=cfg_path, mods_dir=mods_dir, mod_configs_dir=tmp_path / "mc"
+    )
+    win = MainWindow(ctrl)
+    try:
+        assert win.tabs.isMovable() is True
+        ok, msg = ctrl.set_mod_enabled("order_tab_mod", True)
+        assert ok, msg
+        app.processEvents()
+
+        # Move mod tab to index 1 and intel tab to index 0
+        bar = win.tabs.tabBar()
+        mod_idx = win._current_tab_keys().index("mod:order_tab_mod")
+        bar.moveTab(mod_idx, 1)
+        intel_idx = win._current_tab_keys().index("intel")
+        bar.moveTab(intel_idx, 0)
+        app.processEvents()
+
+        expected = win._current_tab_keys()
+        assert expected[0] == "intel"
+        assert expected[1] == "dashboard"
+        assert expected[2] == "mod:order_tab_mod"
+        # Save full settings must preserve tab_order
+        win._save_all_settings()
+        reloaded_cfg = load_config(path=cfg_path)
+        assert reloaded_cfg.tab_order == expected
+    finally:
+        win._really_quit = True
+        win.close()
+        ctrl.shutdown()
+
+    # Reopen MainWindow -> order (including Mod tab) restores automatically
+    reloaded_cfg.audio.enabled = False
+    ctrl2 = SentinelController(
+        config=reloaded_cfg, config_path=cfg_path, mods_dir=mods_dir, mod_configs_dir=tmp_path / "mc"
+    )
+    win2 = MainWindow(ctrl2)
+    try:
+        app.processEvents()
+        assert win2._current_tab_keys() == expected
+        # Reset restores default order
+        win2._reset_default_tab_order()
+        app.processEvents()
+        assert win2._current_tab_keys()[:6] == [
+            "dashboard", "vision", "intel", "notifiers", "general", "mods"
+        ]
+        assert load_config(path=cfg_path).tab_order == []
+    finally:
+        win2._really_quit = True
+        win2.close()
+        ctrl2.shutdown()

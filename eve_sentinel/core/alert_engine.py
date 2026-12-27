@@ -40,6 +40,10 @@ class AlertEngine:
         self._global_gate_jump_until: float = 0.0
         self._cooldowns: dict[str, _CooldownRecord] = {}
         self._zone_confirm_streak: dict[str, int] = {}
+        self._zone_clear_streak: dict[str, int] = {}
+        self._zone_active_threat: dict[str, tuple[int, int, int]] = {}  # zone_id -> (red, orange, neutral)
+        self._zone_char_map: dict[str, str] = {}  # zone_id -> character_name.lower()
+        self._intel_active_threats: dict[str, tuple[float, AlertSeverity, int]] = {}  # sys -> (ts, sev, cnt)
         self._last_system_by_speaker: dict[tuple[str, str], tuple[float, int]] = {}
 
     def update_config(self, config: AppConfig) -> None:
@@ -56,6 +60,13 @@ class AlertEngine:
                     deadline = time.monotonic() + grace
                     self._gate_jump_until[loc.character_name.lower()] = deadline
                     self._global_gate_jump_until = max(self._global_gate_jump_until, deadline)
+                cname_low = loc.character_name.lower()
+                for zid, zchar in list(self._zone_char_map.items()):
+                    if zchar == cname_low:
+                        self._zone_active_threat.pop(zid, None)
+                        self._zone_clear_streak.pop(zid, None)
+                        self._zone_confirm_streak.pop(zid, None)
+                        self._cooldowns.pop(f"local_vision:{zid}", None)
 
     def get_locations(self) -> list[CharacterLocation]:
         with self._lock:
@@ -133,6 +144,10 @@ class AlertEngine:
 
         # Handle clear / kill messages cleanly
         if parsed.is_clear:
+            if best_system is not None:
+                with self._lock:
+                    self._intel_active_threats.pop(best_system.name.lower(), None)
+                    self._cooldowns.pop(f"intel:{best_system.name.lower()}", None)
             severity = AlertSeverity.INFO
             title = f"[{msg.channel_name}] 星系清场: {system_label}"
             body = f"{msg.speaker}: {msg.text}"
@@ -195,11 +210,16 @@ class AlertEngine:
             else:
                 severity = AlertSeverity.INFO
 
-        # Cooldown check (skip for historical backfill so live alerts are never suppressed)
+        # Cooldown / hostile-once deduplication check (skip for historical backfill)
         cooldown_key = f"intel:{(best_system.name if best_system else msg.channel_name).lower()}"
+        sys_key = (best_system.name if best_system else msg.channel_name).lower()
+        cur_cnt = int(parsed.reported_count or 1)
         metric = -(best_jumps if best_jumps is not None else 99)  # higher metric = closer/worse
         if not msg.is_backfill and severity.rank >= AlertSeverity.MEDIUM.rank:
-            if not self._allow_by_cooldown(cooldown_key, severity, metric, cfg.cooldown_seconds):
+            if cfg.dedup_hostile_once and cfg.cooldown_seconds > 0:
+                if not self._allow_intel_once(sys_key, severity, cur_cnt, cfg.threat_ttl_minutes):
+                    severity = AlertSeverity.INFO
+            elif not self._allow_by_cooldown(cooldown_key, severity, metric, cfg.cooldown_seconds):
                 # Downgrade suppressed alert to INFO so UI still shows log without re-ringing
                 severity = AlertSeverity.INFO
 
@@ -289,8 +309,15 @@ class AlertEngine:
 
         if not reasons:
             self._zone_confirm_streak[zone.id] = 0
+            clean_streak = self._zone_clear_streak.get(zone.id, 0) + 1
+            self._zone_clear_streak[zone.id] = clean_streak
+            if clean_streak >= max(2, zone.confirm_frames):
+                with self._lock:
+                    self._zone_active_threat.pop(zone.id, None)
+                    self._cooldowns.pop(f"local_vision:{zone.id}", None)
             return None
 
+        self._zone_clear_streak[zone.id] = 0
         # Consecutive-frame confirmation to filter single-frame UI flicker
         streak = self._zone_confirm_streak.get(zone.id, 0) + 1
         self._zone_confirm_streak[zone.id] = streak
@@ -300,11 +327,38 @@ class AlertEngine:
 
         with self._lock:
             cfg = self.config
+            if zone.character_name:
+                self._zone_char_map[zone.id] = zone.character_name.lower()
             char_sys = self._find_character_system_locked(zone.character_name)
 
         cooldown_key = f"local_vision:{zone.id}"
         severity = AlertSeverity.CRITICAL
-        if not self._allow_by_cooldown(cooldown_key, severity, threat_score, cfg.cooldown_seconds):
+        if cfg.dedup_hostile_once:
+            cur_threat = (
+                snapshot.red_rows if zone.detect_red else 0,
+                snapshot.orange_rows if zone.detect_orange else 0,
+                effective_neutrals if zone.detect_neutral else 0,
+            )
+            count_jump = bool(zone.detect_count_increase and snapshot.count_increased)
+            with self._lock:
+                prev_threat = self._zone_active_threat.get(zone.id)
+                if prev_threat is None:
+                    self._zone_active_threat[zone.id] = cur_threat
+                else:
+                    escalated = (
+                        cur_threat[0] > prev_threat[0]
+                        or cur_threat[1] > prev_threat[1]
+                        or cur_threat[2] > prev_threat[2]
+                        or count_jump
+                    )
+                    if not escalated:
+                        return None
+                    self._zone_active_threat[zone.id] = (
+                        max(prev_threat[0], cur_threat[0]),
+                        max(prev_threat[1], cur_threat[1]),
+                        max(prev_threat[2], cur_threat[2]),
+                    )
+        elif not self._allow_by_cooldown(cooldown_key, severity, threat_score, cfg.cooldown_seconds):
             return None
 
         reason_str = "，".join(reasons)
@@ -355,6 +409,31 @@ class AlertEngine:
         if len(self._locations) == 1:
             return next(iter(self._locations.values())).system_name
         return None
+
+    def _allow_intel_once(
+        self,
+        sys_key: str,
+        severity: AlertSeverity,
+        reported_count: int,
+        ttl_minutes: int,
+    ) -> bool:
+        now = time.monotonic()
+        ttl_sec = max(60.0, float(ttl_minutes) * 60.0)
+        with self._lock:
+            rec = self._intel_active_threats.get(sys_key)
+            if rec is None or (now - rec[0]) >= ttl_sec:
+                self._intel_active_threats[sys_key] = (now, severity, reported_count)
+                return True
+            _last_ts, prev_sev, prev_cnt = rec
+            if severity.rank > prev_sev.rank or reported_count > prev_cnt:
+                self._intel_active_threats[sys_key] = (
+                    now,
+                    severity if severity.rank >= prev_sev.rank else prev_sev,
+                    max(prev_cnt, reported_count),
+                )
+                return True
+            self._intel_active_threats[sys_key] = (now, prev_sev, prev_cnt)
+            return False
 
     def _allow_by_cooldown(
         self,

@@ -62,6 +62,7 @@ from ..config import (
     diagnose_eve_chatlog_dir,
     get_config_path,
     normalize_eve_chatlog_dir,
+    save_config,
 )
 from ..core.controller import SentinelController
 from ..core.updater import (
@@ -197,6 +198,8 @@ class MainWindow(QMainWindow):
         self._announcement_feed: Optional[AnnouncementFeed] = None
         self._active_theme = normalize_theme_key(controller.config.ui_theme)
         self._mod_tabs: dict[str, QWidget] = {}
+        self._mod_tab_instances: dict[str, object] = {}
+        self._applying_tab_order = False
         self._tour_overlay: Optional[SpotlightTourOverlay] = None
         self._wizard_overlay: Optional[OnboardingWizard] = None
         self._paused_since: Optional[float] = None
@@ -363,7 +366,10 @@ class MainWindow(QMainWindow):
 
         # Tabs
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_dashboard_tab(), "◎ 战术星图（主界面）")
+        self.tabs.setMovable(True)
+        self.dashboard_tab = self._build_dashboard_tab()
+        self.dashboard_tab.setProperty("_tab_key", "dashboard")
+        self.tabs.addTab(self.dashboard_tab, "◎ 战术星图（主界面）")
 
         self.vision_tab = LocalVisionTab(
             controller=self._controller,
@@ -371,21 +377,34 @@ class MainWindow(QMainWindow):
             show_parent_window=self._restore_from_pick,
         )
         self.vision_tab.zones_changed.connect(self._on_zones_changed)
+        self.vision_tab.setProperty("_tab_key", "vision")
         self.tabs.addTab(self.vision_tab, "◉ 桌面 Local 识别（多开）")
 
-        self.tabs.addTab(self._build_intel_rules_tab(), "📜 联盟日志与声音规则")
+        self.intel_rules_tab = self._build_intel_rules_tab()
+        self.intel_rules_tab.setProperty("_tab_key", "intel")
+        self.tabs.addTab(self.intel_rules_tab, "📜 联盟日志与声音规则")
 
         self.notifiers_tab = NotifiersTab(self._controller)
+        self.notifiers_tab.setProperty("_tab_key", "notifiers")
         self.tabs.addTab(self.notifiers_tab, "📱 手机与 IM 推送中心")
 
-        self.tabs.addTab(self._build_general_settings_tab(), "◈ 通用与默认设置")
+        self.general_settings_tab = self._build_general_settings_tab()
+        self.general_settings_tab.setProperty("_tab_key", "general")
+        self.tabs.addTab(self.general_settings_tab, "◈ 通用与默认设置")
 
         self.mods_tab = ModsTab(
             controller=self._controller,
             hide_parent_window=self.hide,
             show_parent_window=self._restore_from_pick,
         )
+        self.mods_tab.setProperty("_tab_key", "mods")
         self.tabs.addTab(self.mods_tab, "🧩 Mod 扩展中心")
+
+        tab_bar = self.tabs.tabBar()
+        tab_bar.tabMoved.connect(self._on_tab_moved)
+        tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        tab_bar.customContextMenuRequested.connect(self._on_tab_bar_context_menu)
+        self._apply_saved_tab_order()
 
         main_layout.addWidget(self.tabs, 1)
 
@@ -670,9 +689,17 @@ class MainWindow(QMainWindow):
         self.chk_alert_clear.setChecked(cfg.alert_on_clear)
         self.chk_alert_kill = QCheckBox("击杀报告也按普通预警升级")
         self.chk_alert_kill.setChecked(cfg.alert_on_kill)
+        self.chk_dedup_hostile_once = QCheckBox("同红名只响应一次")
+        self.chk_dedup_hostile_once.setChecked(cfg.dedup_hostile_once)
+        self.chk_dedup_hostile_once.setToolTip(
+            "开启后：\n"
+            "• 本地视觉：同一批红名留在本地不重复警报，直到人数增加或连续消失后再进场；\n"
+            "• 联盟报点：同一星系未清场（clr）且未超 TTL 前，重复报点仅静默记录不重复警报（人数/级别升级仍会提醒）。"
+        )
         opt_row.addWidget(self.chk_alert_no_loc)
         opt_row.addWidget(self.chk_alert_clear)
         opt_row.addWidget(self.chk_alert_kill)
+        opt_row.addWidget(self.chk_dedup_hostile_once)
         opt_row.addStretch()
         rf.addRow("附加选项：", opt_row)
 
@@ -1173,12 +1200,14 @@ class MainWindow(QMainWindow):
             default_self_neutral_offset=self.spin_def_offset.value(),
             default_confirm_frames=self.spin_def_confirm.value(),
             cooldown_seconds=self.spin_cooldown.value(),
+            dedup_hostile_once=self.chk_dedup_hostile_once.isChecked(),
             gate_jump_grace_seconds=self.spin_grace.value(),
             vision_interval_ms=self.spin_interval.value(),
             ignored_keywords=ignored,
             whitelist_speakers=whitelist,
             local_zones=self.vision_tab.get_zones(),
             enabled_mods=self._controller.mod_manager.enabled_mod_ids(),
+            tab_order=list(self._controller.config.tab_order),
             gamelog_dir=self._controller.config.gamelog_dir,
             audio=AudioConfig(
                 enabled=self.chk_audio_en.isChecked(),
@@ -1560,22 +1589,25 @@ class MainWindow(QMainWindow):
 
         step_hooks = [
             (
-                lambda: self.tabs.setCurrentIndex(0),
+                lambda: self.tabs.setCurrentWidget(self.dashboard_tab),
                 lambda: [r for r in (self._rect_of_widget(self.btn_onboarding),) if r is not None],
             ),
             (
-                lambda: self.tabs.setCurrentIndex(2),
-                lambda: [r for r in (self._rect_of_tab(2),) if r is not None],
+                lambda: self.tabs.setCurrentWidget(self.intel_rules_tab),
+                lambda: [r for r in (self._rect_of_tab(self.tabs.indexOf(self.intel_rules_tab)),) if r is not None],
             ),
             (
-                lambda: self.tabs.setCurrentIndex(1),
-                lambda: [r for r in (self._rect_of_tab(1),) if r is not None],
+                lambda: self.tabs.setCurrentWidget(self.vision_tab),
+                lambda: [r for r in (self._rect_of_tab(self.tabs.indexOf(self.vision_tab)),) if r is not None],
             ),
             (
-                lambda: self.tabs.setCurrentIndex(3),
+                lambda: self.tabs.setCurrentWidget(self.notifiers_tab),
                 lambda: [
                     r
-                    for r in (self._rect_of_tab(3), self._rect_of_widget(self.btn_guard))
+                    for r in (
+                        self._rect_of_tab(self.tabs.indexOf(self.notifiers_tab)),
+                        self._rect_of_widget(self.btn_guard),
+                    )
                     if r is not None
                 ],
             ),
@@ -1583,7 +1615,7 @@ class MainWindow(QMainWindow):
 
         def _on_done(applied: bool, start_tour: bool) -> None:
             self._wizard_overlay = None
-            self.tabs.setCurrentIndex(0)
+            self.tabs.setCurrentWidget(self.dashboard_tab)
             if applied:
                 self._sync_ui_after_onboarding()
             if start_tour:
@@ -1617,7 +1649,7 @@ class MainWindow(QMainWindow):
             self._tour_overlay.finish_tour()
             self._tour_overlay = None
 
-        ensure_dash = lambda: self.tabs.setCurrentIndex(0)
+        ensure_dash = lambda: self.tabs.setCurrentWidget(self.dashboard_tab)
         steps = [
             TourStep(
                 target_getter=lambda: self.btn_guard,
@@ -1701,7 +1733,14 @@ class MainWindow(QMainWindow):
             mid = rec.manifest.id
             active_ids.add(mid)
             if mid in self._mod_tabs:
-                continue
+                if self._mod_tab_instances.get(mid) is rec.instance:
+                    continue
+                old_w = self._mod_tabs.pop(mid)
+                self._mod_tab_instances.pop(mid, None)
+                old_idx = self.tabs.indexOf(old_w)
+                if old_idx >= 0:
+                    self.tabs.removeTab(old_idx)
+                old_w.deleteLater()
             tab_w = None
             try:
                 tab_w = rec.instance.create_tab_widget(rec.context, self.tabs)
@@ -1710,15 +1749,77 @@ class MainWindow(QMainWindow):
                     mid, f"[UI异常已隔离] create_tab_widget: {exc}"
                 )
             if isinstance(tab_w, QWidget):
+                tab_w.setProperty("_tab_key", f"mod:{mid}")
                 self._mod_tabs[mid] = tab_w
+                self._mod_tab_instances[mid] = rec.instance
                 self.tabs.addTab(tab_w, f"🧩 {rec.manifest.name}")
 
         for gone_id in [mid for mid in self._mod_tabs if mid not in active_ids]:
             w = self._mod_tabs.pop(gone_id)
+            self._mod_tab_instances.pop(gone_id, None)
             idx = self.tabs.indexOf(w)
             if idx >= 0:
                 self.tabs.removeTab(idx)
             w.deleteLater()
+        self._apply_saved_tab_order()
+
+    def _current_tab_keys(self) -> list[str]:
+        keys: list[str] = []
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            key = str(w.property("_tab_key") or "").strip() if w is not None else ""
+            if key:
+                keys.append(key)
+        return keys
+
+    def _apply_order_list(self, order: list[str]) -> None:
+        if not order:
+            return
+        cur_w = self.tabs.currentWidget()
+        self._applying_tab_order = True
+        try:
+            bar = self.tabs.tabBar()
+            target_idx = 0
+            for key in order:
+                found_idx = -1
+                for i in range(target_idx, self.tabs.count()):
+                    w = self.tabs.widget(i)
+                    if w is not None and str(w.property("_tab_key") or "") == key:
+                        found_idx = i
+                        break
+                if found_idx < 0:
+                    continue
+                if found_idx != target_idx:
+                    bar.moveTab(found_idx, target_idx)
+                target_idx += 1
+        finally:
+            self._applying_tab_order = False
+            if cur_w is not None:
+                self.tabs.setCurrentWidget(cur_w)
+
+    def _apply_saved_tab_order(self) -> None:
+        self._apply_order_list(list(self._controller.config.tab_order or []))
+
+    def _on_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
+        if self._applying_tab_order:
+            return
+        keys = self._current_tab_keys()
+        self._controller.config.tab_order = keys
+        save_config(self._controller.config, path=self._controller._config_path)
+        self.statusBar().showMessage("标签页顺序已保存（右键标签栏可恢复默认顺序）", 3000)
+
+    def _reset_default_tab_order(self) -> None:
+        default_order = ["dashboard", "vision", "intel", "notifiers", "general", "mods"]
+        self._controller.config.tab_order = []
+        save_config(self._controller.config, path=self._controller._config_path)
+        self._apply_order_list(default_order)
+        self.statusBar().showMessage("已恢复默认标签页顺序", 3000)
+
+    def _on_tab_bar_context_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self)
+        act_reset = menu.addAction("恢复默认标签页顺序")
+        act_reset.triggered.connect(self._reset_default_tab_order)
+        menu.exec(self.tabs.tabBar().mapToGlobal(pos))
 
     def _enabled_push_names(self) -> list[str]:
         cfg = self._controller.config

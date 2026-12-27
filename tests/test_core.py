@@ -435,3 +435,59 @@ def test_window_capture_filters_eve_o_preview_thumbnails() -> None:
     ]
     best = _select_best_window(raw, "EVE - alww2468")
     assert best is not None and best.hwnd == 4 and best.width == 2576
+
+
+
+def test_dedup_hostile_once_local_vision_and_intel() -> None:
+    sm = StarMap.load()
+    cfg = AppConfig(
+        alert_jumps_high=3,
+        alert_jumps_medium=6,
+        cooldown_seconds=1,
+        threat_ttl_minutes=5,
+        dedup_hostile_once=True,
+    )
+    engine = AlertEngine(cfg, sm)
+    engine.record_location(
+        CharacterLocation("MainPilot", "1001", "TDP-T3", datetime.now()),
+        is_initial=True,
+    )
+
+    # 1. Local vision: same red stays -> alerts once; escalation alerts; 2 clean frames resets
+    zone = LocalWatchZone(name="MainLocal", character_name="MainPilot", confirm_frames=2, detect_red=True)
+    snap_1red = LocalVisionSnapshot(zone_id=zone.id, zone_name=zone.name, red_rows=1)
+    assert engine.evaluate_local_vision(zone, snap_1red) is None
+    ev1 = engine.evaluate_local_vision(zone, snap_1red)
+    assert ev1 is not None and ev1.severity == AlertSeverity.CRITICAL
+    # Still 1 red after cooldown elapsed -> suppressed
+    assert engine.evaluate_local_vision(zone, snap_1red) is None
+    assert engine.evaluate_local_vision(zone, snap_1red) is None
+    # Escalates to 2 reds -> triggers immediately
+    snap_2red = LocalVisionSnapshot(zone_id=zone.id, zone_name=zone.name, red_rows=2)
+    assert engine.evaluate_local_vision(zone, snap_2red) is not None
+    # 2 clean frames reset latch -> re-entering 1 red triggers again
+    snap_clean = LocalVisionSnapshot(zone_id=zone.id, zone_name=zone.name, red_rows=0)
+    assert engine.evaluate_local_vision(zone, snap_clean) is None
+    assert engine.evaluate_local_vision(zone, snap_clean) is None
+    assert engine.evaluate_local_vision(zone, snap_1red) is None
+    assert engine.evaluate_local_vision(zone, snap_1red) is not None
+
+    # Turn off dedup -> reverts to periodic cooldown behavior
+    cfg_off = AppConfig(cooldown_seconds=0, dedup_hostile_once=False)
+    engine.update_config(cfg_off)
+    assert engine.evaluate_local_vision(zone, snap_1red) is not None
+
+    # 2. Intel channel: same system suppressed until escalated or cleared (clr)
+    engine.update_config(cfg)
+    m_1 = ChatMessage("TMD Intel", "MainPilot", "1001", "2026.12.28 01:00:00", "Scout", "OJT-J3* +1 sabre", "")
+    assert engine.evaluate_intel(m_1).severity == AlertSeverity.HIGH
+    # Repeat report (even after cooldown) -> downgraded to INFO
+    assert engine.evaluate_intel(m_1).severity == AlertSeverity.INFO
+    # Count escalates +1 -> +3 -> triggers HIGH again
+    m_3 = ChatMessage("TMD Intel", "MainPilot", "1001", "2026.12.28 01:00:10", "Scout", "OJT-J3* +3 sabre", "")
+    assert engine.evaluate_intel(m_3).severity == AlertSeverity.HIGH
+    assert engine.evaluate_intel(m_3).severity == AlertSeverity.INFO
+    # Clear resets active latch -> next report alerts HIGH again
+    m_clr = ChatMessage("TMD Intel", "MainPilot", "1001", "2026.12.28 01:00:20", "Scout", "OJT-J3* clr", "")
+    assert engine.evaluate_intel(m_clr).is_clear is True
+    assert engine.evaluate_intel(m_1).severity == AlertSeverity.HIGH

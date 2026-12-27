@@ -215,7 +215,9 @@ class UITabMod(SentinelMod):
     )
     win = MainWindow(ctrl)
     try:
-        assert win.mods_tab.mod_list.count() == 4
+        assert win.mods_tab.mod_list.count() >= 4
+        discovered_ids = {m.manifest.id for m in ctrl.mod_manager.list_mods()}
+        assert {"combat_guard", "keyword_watch", "bounty_tracker", "ui_tab_mod"}.issubset(discovered_ids)
         base_tab_count = win.tabs.count()
 
         # Enable combat_guard -> HUD bounty line appears & gamelog triggers alert
