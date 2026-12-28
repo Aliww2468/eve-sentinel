@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import sys
 from typing import Optional
 
+import cv2
 import numpy as np
 
 from ..models import RectRegion
@@ -262,7 +263,7 @@ class WindowCaptureSession:
         self._bgra_view: Optional[np.ndarray] = None
 
     def close(self) -> None:
-        if not _is_windows():
+        if not self._mem_dc or not _is_windows():
             return
         gdi32 = ctypes.windll.gdi32
         if self._old_obj and self._mem_dc:
@@ -371,8 +372,8 @@ class WindowCaptureSession:
                 if x2 - x1 < 4 or y2 - y1 < 4:
                     out.append(None)
                 else:
-                    # Copy ONLY the tiny cropped ROI (~0.15 MB instead of 11 MB!)
-                    out.append(bgra[y1:y2, x1:x2, :3].copy())
+                    # Convert the strided ROI directly to an owned BGR buffer.
+                    out.append(cv2.cvtColor(bgra[y1:y2, x1:x2], cv2.COLOR_BGRA2BGR))
             return out, ""
         finally:
             user32.ReleaseDC(hwnd, hwnd_dc)
