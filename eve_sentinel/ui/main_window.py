@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from .. import RUNTIME_COMPAT, __version__
@@ -271,29 +272,7 @@ class MainWindow(QMainWindow):
         )
         top_bar.addWidget(self.lbl_run_badge)
 
-        self.lbl_starmap_info = QLabel(
-            f"星图库：{self._controller.starmap.system_count} 星系"
-        )
-        self.lbl_starmap_info.setStyleSheet("color: #8b92a5; font-weight: 600;")
-        top_bar.addWidget(self.lbl_starmap_info)
         top_bar.addStretch()
-
-        self.btn_announcements = QPushButton("📢 公告栏")
-        self.btn_announcements.setToolTip("查看来自 GitHub 的置顶公告与历次版本更新日志")
-        self.btn_announcements.clicked.connect(self._open_announcement_dialog)
-        top_bar.addWidget(self.btn_announcements)
-
-        self.btn_onboarding = QPushButton("🧭 新手引导")
-        self.btn_onboarding.setToolTip("随时重新打开 4 步快速配置向导，或观看主界面关键按钮高亮导览")
-        onb_menu = QMenu(self)
-        act_wiz = QAction("快速配置向导（4 步）", self)
-        act_wiz.triggered.connect(lambda: self._open_onboarding_wizard(manual=True))
-        act_tour = QAction("主界面高亮导览（20 秒）", self)
-        act_tour.triggered.connect(self._start_spotlight_tour)
-        onb_menu.addAction(act_wiz)
-        onb_menu.addAction(act_tour)
-        self.btn_onboarding.setMenu(onb_menu)
-        top_bar.addWidget(self.btn_onboarding)
 
         self.btn_toggle_run = QPushButton("暂停监控")
         self.btn_toggle_run.clicked.connect(self._toggle_running)
@@ -313,23 +292,15 @@ class MainWindow(QMainWindow):
         self.btn_guard.toggled.connect(self._on_guard_toggled)
         top_bar.addWidget(self.btn_guard)
 
-        self.btn_sim_intel = QPushButton("模拟联盟预警")
-        self.btn_sim_intel.clicked.connect(
-            lambda: self._controller.trigger_simulated_alert(critical=False)
-        )
-        top_bar.addWidget(self.btn_sim_intel)
-
-        self.btn_sim_local = QPushButton("模拟本地进敌")
-        self.btn_sim_local.setProperty("accent", "danger")
-        self.btn_sim_local.clicked.connect(
-            lambda: self._controller.trigger_simulated_alert(critical=True)
-        )
-        top_bar.addWidget(self.btn_sim_local)
-
         self.btn_save_all = QPushButton("保存并应用全部设置")
         self.btn_save_all.setProperty("accent", "primary")
         self.btn_save_all.clicked.connect(self._save_all_settings)
         top_bar.addWidget(self.btn_save_all)
+
+        self.btn_more = QPushButton("更多")
+        self.btn_more.setToolTip("公告栏、新手引导与模拟预警演练")
+        self.btn_more.setMenu(self._build_more_menu())
+        top_bar.addWidget(self.btn_more)
 
         main_layout.addLayout(top_bar)
 
@@ -418,6 +389,40 @@ class MainWindow(QMainWindow):
         self.btn_status_update.clicked.connect(lambda: self._start_update_check(manual=True))
         self.statusBar().addPermanentWidget(self.btn_status_update)
 
+    def _build_more_menu(self) -> QMenu:
+        """Low-frequency top bar actions, collected behind the「更多」button."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+
+        self.act_announcements = menu.addAction("📢 公告栏")
+        self.act_announcements.setToolTip("查看来自 GitHub 的置顶公告与历次版本更新日志")
+        self.act_announcements.triggered.connect(self._open_announcement_dialog)
+
+        self.menu_onboarding = menu.addMenu("🧭 新手引导")
+        self.act_onboarding_wizard = self.menu_onboarding.addAction("快速配置向导（4 步）")
+        self.act_onboarding_wizard.triggered.connect(
+            lambda: self._open_onboarding_wizard(manual=True)
+        )
+        self.act_onboarding_tour = self.menu_onboarding.addAction("主界面高亮导览（20 秒）")
+        self.act_onboarding_tour.triggered.connect(self._start_spotlight_tour)
+
+        menu.addSeparator()
+        self.act_sim_intel = menu.addAction("模拟联盟预警")
+        self.act_sim_intel.triggered.connect(
+            lambda: self._controller.trigger_simulated_alert(critical=False)
+        )
+        self.act_sim_local = menu.addAction("模拟本地进敌")
+        self.act_sim_local.triggered.connect(
+            lambda: self._controller.trigger_simulated_alert(critical=True)
+        )
+
+        menu.addSeparator()
+        self.act_starmap_info = menu.addAction(
+            f"星图库：{self._controller.starmap.system_count} 星系"
+        )
+        self.act_starmap_info.setEnabled(False)
+        return menu
+
     def _build_dashboard_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -503,11 +508,6 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.lbl_region)
         bar.addWidget(self.combo_region)
 
-        self.btn_name_lang = QPushButton("中/英: 中文" if init_lang == "zh" else "中/英: EN")
-        self.btn_name_lang.setToolTip("一键切换星系与星域名显示语言（中文优先 ⇄ 英文原名）")
-        self.btn_name_lang.clicked.connect(self._toggle_system_name_lang)
-        bar.addWidget(self.btn_name_lang)
-
         self.lbl_map_range = QLabel("视野:")
         self.spin_map_range = QSpinBox()
         self.spin_map_range.setRange(1, 12)
@@ -519,7 +519,9 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.spin_map_range)
 
         self.edit_map_search = QLineEdit()
-        self.edit_map_search.setPlaceholderText("搜索星系（中/英均可，如 吉他、TDP-T3）回车定位…")
+        self.edit_map_search.setPlaceholderText("搜索星系…")
+        self.edit_map_search.setToolTip("搜索星系（中/英均可，如 吉他、TDP-T3），回车定位")
+        self.edit_map_search.setMinimumWidth(120)
         self.edit_map_search.setClearButtonEnabled(True)
         self._map_completer = QCompleter(
             self._controller.starmap.all_completion_labels(lang=init_lang), self
@@ -555,18 +557,35 @@ class MainWindow(QMainWindow):
         btn_self.clicked.connect(self._on_map_focus_self)
         bar.addWidget(btn_self)
 
-        btn_fit_all = QPushButton("全图")
-        btn_fit_all.setToolTip("缩放适应当前整个星域总览")
-        btn_fit_all.clicked.connect(lambda: self.starmap_view.reset_view())
-        bar.addWidget(btn_fit_all)
+        self.btn_map_options = QPushButton("显示选项")
+        self.btn_map_options.setToolTip("全图、名称语言、浮层、标记保留时间与清除标记")
+        self.btn_map_options.setMenu(self._build_map_options_menu(init_lang))
+        bar.addWidget(self.btn_map_options)
+        return bar
 
-        self.btn_hide_hud = QPushButton("隐藏浮层")
-        self.btn_hide_hud.setCheckable(True)
-        self.btn_hide_hud.setToolTip("一键彻底隐藏/显示星图左上与右上浮层卡片（也可直接点击浮层标题单独收起）")
-        self.btn_hide_hud.toggled.connect(self._on_hide_hud_toggled)
-        bar.addWidget(self.btn_hide_hud)
+    def _build_map_options_menu(self, init_lang: str) -> QMenu:
+        """Low-frequency starmap options, collected behind the「显示选项」button."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
 
-        bar.addWidget(QLabel("保留:"))
+        self.act_fit_all = menu.addAction("全图")
+        self.act_fit_all.setToolTip("缩放适应当前整个星域总览")
+        self.act_fit_all.triggered.connect(lambda: self.starmap_view.reset_view())
+
+        self.act_name_lang = menu.addAction("中/英: 中文" if init_lang == "zh" else "中/英: EN")
+        self.act_name_lang.setToolTip("一键切换星系与星域名显示语言（中文优先 ⇄ 英文原名）")
+        self.act_name_lang.triggered.connect(self._toggle_system_name_lang)
+
+        self.act_hide_hud = menu.addAction("隐藏浮层")
+        self.act_hide_hud.setCheckable(True)
+        self.act_hide_hud.setToolTip("一键彻底隐藏/显示星图左上与右上浮层卡片（也可直接点击浮层标题单独收起）")
+        self.act_hide_hud.toggled.connect(self._on_hide_hud_toggled)
+
+        menu.addSeparator()
+        ttl_row = QWidget(menu)
+        ttl_layout = QHBoxLayout(ttl_row)
+        ttl_layout.setContentsMargins(18, 4, 18, 4)
+        ttl_layout.addWidget(QLabel("标记保留:"))
         self.spin_threat_ttl = QSpinBox()
         self.spin_threat_ttl.setRange(1, 60)
         self.spin_threat_ttl.setValue(5)
@@ -575,12 +594,14 @@ class MainWindow(QMainWindow):
         self.spin_threat_ttl.valueChanged.connect(
             lambda v: self.starmap_view.set_threat_ttl(v * 60)
         )
-        bar.addWidget(self.spin_threat_ttl)
+        ttl_layout.addWidget(self.spin_threat_ttl, 1)
+        ttl_action = QWidgetAction(menu)
+        ttl_action.setDefaultWidget(ttl_row)
+        menu.addAction(ttl_action)
 
-        btn_clear_marks = QPushButton("清除星图标记")
-        btn_clear_marks.clicked.connect(lambda: self.starmap_view.clear_threats())
-        bar.addWidget(btn_clear_marks)
-        return bar
+        self.act_clear_marks = menu.addAction("清除星图标记")
+        self.act_clear_marks.triggered.connect(lambda: self.starmap_view.clear_threats())
+        return menu
 
     def _build_intel_rules_tab(self) -> QWidget:
         scroll = QScrollArea()
@@ -1286,7 +1307,6 @@ class MainWindow(QMainWindow):
             theme=resolved, ui_font=ui_font, code_font=code_font, font_size=font_size
         )
         muted_col = str(pal["text_muted"])
-        self.lbl_starmap_info.setStyleSheet(f"color: {muted_col}; font-weight: 600;")
         if self._latest_release is None:
             self.btn_status_update.setStyleSheet(
                 f"color: {muted_col}; padding: 2px 8px; border: none;"
@@ -1345,7 +1365,7 @@ class MainWindow(QMainWindow):
     def _apply_system_name_lang(self, lang: str, sync_settings_combo: bool = True) -> None:
         target = "en" if str(lang or "zh").lower() == "en" else "zh"
         self.starmap_view.set_name_lang(target)
-        self.btn_name_lang.setText("中/英: 中文" if target == "zh" else "中/英: EN")
+        self.act_name_lang.setText("中/英: 中文" if target == "zh" else "中/英: EN")
         if sync_settings_combo and hasattr(self, "combo_name_lang"):
             self.combo_name_lang.blockSignals(True)
             self.combo_name_lang.setCurrentIndex(1 if target == "en" else 0)
@@ -1380,7 +1400,6 @@ class MainWindow(QMainWindow):
 
     def _on_hide_hud_toggled(self, hidden: bool) -> None:
         self.starmap_view.set_hud_hidden_all(hidden)
-        self.btn_hide_hud.setText("显示浮层" if hidden else "隐藏浮层")
 
     def _reset_general_defaults(self) -> None:
         defaults = AppConfig()
@@ -1499,10 +1518,12 @@ class MainWindow(QMainWindow):
             and feed.fingerprint != self._controller.config.last_read_announcement_id
             and (feed.releases or feed.pinned_markdown.strip())
         )
-        self.btn_announcements.setText("📢 公告栏 · 新" if has_unread else "📢 公告栏")
-        self.btn_announcements.setProperty("accent", "guard" if has_unread else "")
-        self.btn_announcements.style().unpolish(self.btn_announcements)
-        self.btn_announcements.style().polish(self.btn_announcements)
+        self.act_announcements.setText("📢 公告栏 · 新" if has_unread else "📢 公告栏")
+        # Mirror the badge on the visible button, since the entry itself sits inside its menu
+        self.btn_more.setText("更多 · 新" if has_unread else "更多")
+        self.btn_more.setProperty("accent", "guard" if has_unread else "")
+        self.btn_more.style().unpolish(self.btn_more)
+        self.btn_more.style().polish(self.btn_more)
 
     def _mark_announcement_read(self, feed: AnnouncementFeed) -> None:
         self._announcement_feed = feed
@@ -1590,7 +1611,7 @@ class MainWindow(QMainWindow):
         step_hooks = [
             (
                 lambda: self.tabs.setCurrentWidget(self.dashboard_tab),
-                lambda: [r for r in (self._rect_of_widget(self.btn_onboarding),) if r is not None],
+                lambda: [r for r in (self._rect_of_widget(self.btn_more),) if r is not None],
             ),
             (
                 lambda: self.tabs.setCurrentWidget(self.intel_rules_tab),
@@ -1670,11 +1691,12 @@ class MainWindow(QMainWindow):
                 before_show=ensure_dash,
             ),
             TourStep(
-                target_getter=lambda: [self.btn_sim_intel, self.btn_sim_local],
-                title="③ 一键模拟演练（含红色「模拟本地进敌」）",
+                target_getter=lambda: self.btn_more,
+                title="③ 一键模拟演练（在「更多」菜单里）",
                 description=(
-                    "这里照亮的两个按钮分别是「模拟联盟预警」和红色「模拟本地进敌」。\n"
-                    "配好后直接点红色按钮，立刻测试警报声、星图红闪和手机推送！想临时安静可点左侧「静音声音」。"
+                    "点开「更多」，里面有「模拟联盟预警」和「模拟本地进敌」两项。\n"
+                    "配好后点「模拟本地进敌」，立刻测试警报声和星图红闪；先开启驻守还能测试手机推送。"
+                    "想临时安静可点左侧「静音声音」。"
                 ),
                 before_show=ensure_dash,
             ),
@@ -1688,11 +1710,11 @@ class MainWindow(QMainWindow):
                 before_show=ensure_dash,
             ),
             TourStep(
-                target_getter=lambda: [self.btn_announcements, self.btn_onboarding],
-                title="⑤ 公告栏与新手引导",
+                target_getter=lambda: self.btn_more,
+                title="⑤ 公告栏与新手引导（也在「更多」里）",
                 description=(
-                    "「公告栏」可看每次版本更新内容；点旁边的「新手引导」可随时"
-                    "重新运行 4 步配置向导或再次观看本导览。"
+                    "点开「更多」：「公告栏」可看每次版本更新内容，有新公告时按钮会显示「更多 · 新」；"
+                    "「新手引导」可随时重新运行 4 步配置向导或再次观看本导览。"
                 ),
                 before_show=ensure_dash,
             ),

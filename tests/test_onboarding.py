@@ -182,9 +182,9 @@ def test_spotlight_tour_overlay_steps_and_dawn_light_render(tmp_path: Path) -> N
         expected_targets = [
             [win.btn_guard],
             [win.starmap_view],
-            [win.btn_sim_intel, win.btn_sim_local],
+            [win.btn_more],
             [win.tabs.tabBar()],
-            [win.btn_announcements, win.btn_onboarding],
+            [win.btn_more],
         ]
         for idx, widgets in enumerate(expected_targets):
             assert tour.current_index == idx
