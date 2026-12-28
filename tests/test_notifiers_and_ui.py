@@ -370,7 +370,12 @@ def test_window_capture_mode_switching_and_crop(tmp_path, monkeypatch) -> None:
         "find_window_by_title",
         lambda title, fallback_char="": WindowInfo(hwnd=12345, title="EVE - MainPilot", width=320, height=240),
     )
-    monkeypatch.setattr(lv_mod, "capture_window_bgr", lambda hwnd: (win_img, ""))
+    def capture_regions(self, hwnd, regions):
+        assert hwnd == 12345
+        assert regions == [z_win.member_list_region, None]
+        return [crop_window_region(win_img, r) if r else None for r in regions], ""
+
+    monkeypatch.setattr(lv_mod.WindowCaptureSession, "capture_regions", capture_regions)
 
     monitor = lv_mod.LocalVisionMonitor(get_zones=lambda: [z_win], on_snapshot=lambda z, s: None)
     snap, prev_img, _ = monitor.inspect_zone_once(z_win)
@@ -530,7 +535,7 @@ def test_starmap_idle_timer_and_static_cache() -> None:
         view.grab()
         assert view._static_smt_cache is first_cache
 
-        # Adding a fresh threat starts adaptive 120ms pulse timer; hiding pauses it
+        # Adding a fresh threat starts the 30 FPS timer. Hiding releases all pixmaps.
         ev = AlertEvent(
             severity=AlertSeverity.HIGH,
             source=AlertSource.INTEL_LOG,
@@ -546,11 +551,14 @@ def test_starmap_idle_timer_and_static_cache() -> None:
         view.hide()
         app.processEvents()
         assert not view._anim_timer.isActive()
+        assert view._static_smt_cache is None and view._bg_cache is None
+        assert view._hud_status_cache is None and view._legend_cache is None
 
         view.clear_threats()
         view.show()
         app.processEvents()
         assert not view._anim_timer.isActive()
+        assert view._static_smt_cache is not None and view._bg_cache is None
     finally:
         view.close()
 

@@ -16,8 +16,8 @@ from ..core.chatlog import ChatMessage
 from ..core.gamelog import GamelogEntry
 from ..core.starmap import StarMap
 from ..core.window_capture import (
+    WindowCaptureSession,
     capture_window_bgr,
-    crop_window_region,
     find_window_by_title,
     list_capture_windows,
 )
@@ -118,13 +118,13 @@ class ModVisionToolkit:
         win = find_window_by_title(title_pattern)
         if win is None:
             return None
-        full = capture_window_bgr(win.hwnd)
-        if full is None:
-            return None
         r = _coerce_rect(rect)
-        if r is not None:
-            return crop_window_region(full, r)
-        return full
+        if r is None:
+            full, _ = capture_window_bgr(win.hwnd)
+            return full
+        with WindowCaptureSession() as session:
+            crops, _ = session.capture_regions(win.hwnd, [r])
+            return crops[0]
 
     def capture_screen(self, rect: Any) -> Optional[np.ndarray]:
         """Capture a fixed screen region via `mss` and return BGR ndarray."""
@@ -134,7 +134,7 @@ class ModVisionToolkit:
         try:
             with mss.mss() as sct:
                 raw = sct.grab({"left": r.left, "top": r.top, "width": r.width, "height": r.height})
-                return np.array(raw)[:, :, :3].copy()
+                return cv2.cvtColor(np.asarray(raw, dtype=np.uint8), cv2.COLOR_BGRA2BGR)
         except Exception:
             return None
 

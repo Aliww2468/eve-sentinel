@@ -8,7 +8,7 @@ from datetime import datetime
 import re
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import cv2
 import mss
@@ -23,8 +23,6 @@ except Exception:
 from ..models import LocalVisionSnapshot, LocalWatchZone, RectRegion
 from .window_capture import (
     WindowCaptureSession,
-    capture_window_bgr,
-    crop_window_region,
     find_window_by_title,
     window_matches_pattern,
 )
@@ -88,6 +86,27 @@ def _filter_compact_badges(mask: np.ndarray, max_dim: int = 22) -> np.ndarray:
     return keep[labels]
 
 
+def _brightness_percentiles(v: np.ndarray, *quantiles: float) -> tuple[float, ...]:
+    """Linear percentiles of 8-bit values without partitioning an image-sized copy."""
+    cdf = cv2.calcHist([v], [0], None, [256], [0, 256]).cumsum(dtype=np.int64)
+    values = []
+    for q in quantiles:
+        rank = (v.size - 1) * q
+        lower = int(rank)
+        lo = int(cdf.searchsorted(lower, side="right"))
+        frac = rank - lower
+        if not frac:
+            values.append(float(lo))
+        else:
+            hi = int(cdf.searchsorted(lower + 1, side="right"))
+            values.append(lo + (hi - lo) * frac)
+    return tuple(values)
+
+
+def _badge_width(w: int) -> int:
+    return w if w <= 40 else max(28, min(42, int(w * 0.34)))
+
+
 def analyze_member_list_image(
     bgr: np.ndarray,
     min_standing_pixels: int = 10,
@@ -107,25 +126,32 @@ def analyze_member_list_image(
     if bgr is None or bgr.size == 0 or bgr.shape[0] < 6 or bgr.shape[1] < 10:
         return MemberListAnalysis()
 
+    h, w = bgr.shape[:2]
+    badge_w = _badge_width(w)
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    # Only the icon column can contain standings. Include a small right margin
+    # so the morphological open sees the same neighbors at the column boundary.
+    icons = hsv[:, :badge_w + 2]
 
     # HSV ranges tuned for EVE Photon UI standing badges (OpenCV H: 0..179, S: 0..255, V: 0..255)
-    red_mask_1 = cv2.inRange(hsv, np.array([0, 130, 95]), np.array([8, 255, 255]))
-    red_mask_2 = cv2.inRange(hsv, np.array([168, 130, 95]), np.array([179, 255, 255]))
-    red_mask = cv2.bitwise_or(red_mask_1, red_mask_2)
-
-    orange_mask = cv2.inRange(hsv, np.array([9, 135, 120]), np.array([24, 255, 255]))
-
-    blue_mask = cv2.inRange(hsv, np.array([92, 85, 85]), np.array([128, 255, 255]))
-    green_mask = cv2.inRange(hsv, np.array([42, 80, 80]), np.array([86, 255, 255]))
-    purple_mask = cv2.inRange(hsv, np.array([130, 75, 85]), np.array([162, 255, 255]))
-    friendly_mask = cv2.bitwise_or(cv2.bitwise_or(blue_mask, green_mask), purple_mask)
+    red_mask = cv2.bitwise_or(
+        cv2.inRange(icons, (0, 130, 95), (8, 255, 255)),
+        cv2.inRange(icons, (168, 130, 95), (179, 255, 255)),
+    )
+    orange_mask = cv2.inRange(icons, (9, 135, 120), (24, 255, 255))
+    friendly_mask = cv2.bitwise_or(
+        cv2.bitwise_or(
+            cv2.inRange(icons, (92, 85, 85), (128, 255, 255)),
+            cv2.inRange(icons, (42, 80, 80), (86, 255, 255)),
+        ),
+        cv2.inRange(icons, (130, 75, 85), (162, 255, 255)),
+    )
 
     # Bright low-saturation pixels represent sharp pilot names on dark EVE UI background.
     # Morphological top-hat suppresses diffuse space glow/nebula while keeping thin glyph strokes crisp.
-    v_chan = hsv[:, :, 2]
-    s_chan = hsv[:, :, 1]
-    bg_v = float(np.percentile(v_chan, 35))
+    v_chan = cv2.extractChannel(hsv, 2)
+    s_chan = cv2.extractChannel(hsv, 1)
+    (bg_v,) = _brightness_percentiles(v_chan, 0.35)
     text_v_thresh = int(max(115, min(200, bg_v + 55)))
     tophat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
     text_tophat = cv2.morphologyEx(v_chan, cv2.MORPH_TOPHAT, tophat_kernel)
@@ -139,20 +165,16 @@ def analyze_member_list_image(
 
     # EVE standing badges (+ / * / - / orange) ONLY appear in the left icon column.
     # Restrict standing color masks to that left column and reject diffuse nebula blobs.
-    h, w = bgr.shape[:2]
-    badge_w = w if w <= 40 else min(w, max(28, min(42, int(w * 0.34))))
     max_badge_dim = max(22, int(max(12, expected_row_height) * 1.25))
-    badge_red = np.zeros_like(red_mask)
-    badge_orange = np.zeros_like(orange_mask)
-    badge_friendly = np.zeros_like(friendly_mask)
-    badge_red[:, :badge_w] = _filter_compact_badges(red_mask[:, :badge_w], max_dim=max_badge_dim)
-    badge_orange[:, :badge_w] = _filter_compact_badges(orange_mask[:, :badge_w], max_dim=max_badge_dim)
-    badge_friendly[:, :badge_w] = _filter_compact_badges(friendly_mask[:, :badge_w], max_dim=max_badge_dim)
+    badge_red = _filter_compact_badges(red_mask[:, :badge_w], max_dim=max_badge_dim)
+    badge_orange = _filter_compact_badges(orange_mask[:, :badge_w], max_dim=max_badge_dim)
+    badge_friendly = _filter_compact_badges(friendly_mask[:, :badge_w], max_dim=max_badge_dim)
 
     # Remove isolated single-pixel starfield/UI noise
-    combined = cv2.bitwise_or(
+    combined = text_mask.copy()
+    combined[:, :badge_w] = cv2.bitwise_or(
         cv2.bitwise_or(badge_red, badge_orange),
-        cv2.bitwise_or(badge_friendly, text_mask),
+        cv2.bitwise_or(badge_friendly, text_mask[:, :badge_w]),
     )
 
     row_energy = np.count_nonzero(combined, axis=1)
@@ -203,9 +225,9 @@ def analyze_member_list_image(
     for idx, (y1, y2) in enumerate(bands):
         if idx < exclude_top_rows:
             continue
-        b_red = badge_red[y1:y2, :badge_w]
-        b_orange = badge_orange[y1:y2, :badge_w]
-        b_friendly = badge_friendly[y1:y2, :badge_w]
+        b_red = badge_red[y1:y2]
+        b_orange = badge_orange[y1:y2]
+        b_friendly = badge_friendly[y1:y2]
         red_px = int(np.count_nonzero(b_red))
         orange_px = int(np.count_nonzero(b_orange))
         friendly_px = int(np.count_nonzero(b_friendly))
@@ -296,10 +318,9 @@ def annotate_member_list_preview(bgr: np.ndarray, analysis: MemberListAnalysis) 
 def extract_header_text_mask(bgr: np.ndarray) -> np.ndarray:
     """Extract clean binary foreground text mask immune to EVE's semi-transparent space background."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    v_chan = hsv[:, :, 2]
-    s_chan = hsv[:, :, 1]
-    bg_v = float(np.percentile(v_chan, 35))
-    fg_v = float(np.percentile(v_chan, 99.5))
+    v_chan = cv2.extractChannel(hsv, 2)
+    s_chan = cv2.extractChannel(hsv, 1)
+    bg_v, fg_v = _brightness_percentiles(v_chan, 0.35, 0.995)
     span = fg_v - bg_v
     if span < 50.0:
         # No bright foreground text present; reject low-contrast background noise
@@ -572,6 +593,13 @@ def capture_region(region: RectRegion) -> Optional[np.ndarray]:
         return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
 
+_ZoneFrames = tuple[Optional[np.ndarray], Optional[np.ndarray], str]
+
+
+def _has_region(zone: LocalWatchZone) -> bool:
+    return any(r and r.is_valid() for r in (zone.member_list_region, zone.header_count_region))
+
+
 class LocalVisionMonitor:
     """Background loop monitoring all configured desktop LocalWatchZones."""
 
@@ -620,57 +648,57 @@ class LocalVisionMonitor:
         self._hwnd_cache[zone.id] = win.hwnd
         return win.hwnd
 
-    def _capture_zone_frames(
+    def _capture_zones(
         self,
-        zone: LocalWatchZone,
+        zones: list[LocalWatchZone],
+        win_session: WindowCaptureSession,
         sct: Optional[mss.mss] = None,
-        win_session: Optional[WindowCaptureSession] = None,
-    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray], str]:
-        """Grab (member_bgr, header_bgr, error) using either desktop mss or Win32 window capture."""
-        has_member = bool(zone.member_list_region and zone.member_list_region.is_valid())
-        has_header = bool(zone.header_count_region and zone.header_count_region.is_valid())
-        if not has_member and not has_header:
-            return None, None, ""
-
-        if zone.capture_mode == "window":
-            if win_session is not None:
+    ) -> Iterator[tuple[LocalWatchZone, _ZoneFrames]]:
+        """Print each HWND once per poll. Deliver independent crops in configured order."""
+        groups: dict[int, list[int]] = {}
+        handles: dict[int, int] = {}
+        pending: dict[int, _ZoneFrames] = {}
+        for i, zone in enumerate(zones):
+            if zone.capture_mode != "window":
+                continue
+            try:
                 hwnd = self._resolve_zone_hwnd(zone)
                 if hwnd is None:
                     target = zone.window_title or zone.character_name or "未指定窗口"
-                    return None, None, f"未找到目标窗口「{target}」"
-                crops, err = win_session.capture_regions(
-                    hwnd,
-                    [
-                        zone.member_list_region if has_member else None,
-                        zone.header_count_region if has_header else None,
-                    ],
-                )
-                if err:
-                    # Drop cached hwnd if window closed/became invalid
+                    pending[i] = (None, None, f"未找到目标窗口「{target}」")
+                else:
+                    handles[i] = hwnd
+                    groups.setdefault(hwnd, []).append(i)
+            except Exception as exc:
+                pending[i] = (None, None, str(exc))
+
+        for i, zone in enumerate(zones):
+            if zone.capture_mode != "window":
+                try:
+                    member, header = zone.member_list_region, zone.header_count_region
+                    pending[i] = (
+                        self._grab_bgr(sct, member) if member and member.is_valid() else None,
+                        self._grab_bgr(sct, header) if header and header.is_valid() else None,
+                        "",
+                    )
+                except Exception as exc:
+                    pending[i] = (None, None, str(exc))
+            elif i not in pending:
+                hwnd = handles[i]
+                indices = groups[hwnd]
+                regions = []
+                for j in indices:
+                    regions.extend((zones[j].member_list_region, zones[j].header_count_region))
+                try:
+                    crops, err = win_session.capture_regions(hwnd, regions)
+                except Exception as exc:
+                    crops, err = [None] * len(regions), str(exc)
+                for k, j in enumerate(indices):
                     if "关闭" in err or "无效" in err:
-                        self._hwnd_cache.pop(zone.id, None)
-                    return None, None, err
-                return crops[0], crops[1], ""
-
-            win = find_window_by_title(zone.window_title, fallback_char=zone.character_name)
-            if win is None:
-                target = zone.window_title or zone.character_name or "未指定窗口"
-                return None, None, f"未找到目标窗口「{target}」"
-            full_bgr, err = capture_window_bgr(win.hwnd)
-            if full_bgr is None:
-                return None, None, err or f"无法捕捉窗口「{win.title}」"
-            member_bgr = crop_window_region(full_bgr, zone.member_list_region) if has_member else None
-            header_bgr = crop_window_region(full_bgr, zone.header_count_region) if has_header else None
-            return member_bgr, header_bgr, ""
-
-        # Default: desktop screen coordinates via mss
-        if sct is not None:
-            member_bgr = self._grab_bgr(sct, zone.member_list_region) if has_member else None
-            header_bgr = self._grab_bgr(sct, zone.header_count_region) if has_header else None
-        else:
-            member_bgr = capture_region(zone.member_list_region) if has_member else None
-            header_bgr = capture_region(zone.header_count_region) if has_header else None
-        return member_bgr, header_bgr, ""
+                        self._hwnd_cache.pop(zones[j].id, None)
+                    pending[j] = (crops[2 * k], crops[2 * k + 1], err)
+                del crops
+            yield zone, pending.pop(i)
 
     def inspect_zone_once(
         self, zone: LocalWatchZone
@@ -681,10 +709,25 @@ class LocalVisionMonitor:
         header_img: Optional[np.ndarray] = None
 
         try:
-            member_bgr, header_img, err = self._capture_zone_frames(zone, sct=None)
-            if err:
-                snap.error = err
+            if not _has_region(zone):
                 return snap, None, None
+            if zone.capture_mode == "window":
+                # UI previews can target unsaved settings. Never replace a live monitor's HWND.
+                win = find_window_by_title(zone.window_title, fallback_char=zone.character_name)
+                if win is None:
+                    target = zone.window_title or zone.character_name or "未指定窗口"
+                    snap.error = f"未找到目标窗口「{target}」"
+                    return snap, None, None
+                with WindowCaptureSession() as session:
+                    (member_bgr, header_img), err = session.capture_regions(
+                        win.hwnd, [zone.member_list_region, zone.header_count_region]
+                    )
+                if err:
+                    snap.error = err
+                    return snap, None, None
+            else:
+                member_bgr = capture_region(zone.member_list_region) if zone.member_list_region else None
+                header_img = capture_region(zone.header_count_region) if zone.header_count_region else None
 
             if member_bgr is not None:
                 analysis = analyze_member_list_image(
@@ -706,7 +749,7 @@ class LocalVisionMonitor:
                 want_orange = bool(zone.detect_orange and analysis.orange_rows > 0)
                 if want_red or want_orange:
                     h_img, w_img = member_bgr.shape[:2]
-                    badge_w = w_img if w_img <= 40 else min(w_img, max(28, min(42, int(w_img * 0.34))))
+                    badge_w = _badge_width(w_img)
                     if w_img > badge_w + 12:
                         names: list[str] = []
                         seen_l: set[str] = set()
@@ -755,31 +798,39 @@ class LocalVisionMonitor:
 
     def _run_loop(self) -> None:
         mss_cls = getattr(mss, "MSS", mss.mss)
+        previous_ids: set[str] = set()
         with mss_cls() as sct, WindowCaptureSession() as win_sess:
             while not self._stop_event.is_set():
                 t0 = time.monotonic()
-                zones = self._get_zones()
-                for zone in zones:
+                zones = [z for z in self._get_zones() if z.enabled and _has_region(z)]
+                active_ids = {z.id for z in zones}
+                for removed in previous_ids - active_ids:
+                    self.reset_zone_baseline(removed)
+                previous_ids = active_ids
+                captured_window = False
+                for zone, frames in self._capture_zones(zones, win_sess, sct):
                     if self._stop_event.is_set():
                         break
-                    if not zone.enabled:
-                        continue
-                    has_member = bool(zone.member_list_region and zone.member_list_region.is_valid())
-                    has_header = bool(zone.header_count_region and zone.header_count_region.is_valid())
-                    if not has_member and not has_header:
-                        continue
-
-                    snap = self._process_zone(sct, zone, win_session=win_sess)
+                    if zone.capture_mode == "window" and not frames[2]:
+                        captured_window = True
+                    snap = self._process_zone(zone, frames)
+                    del frames
                     try:
                         self._on_snapshot(zone, snap)
                     except Exception:
                         pass
+                    if self._stop_event.is_set():
+                        break
+                if not captured_window:
+                    win_sess.close()
 
                 elapsed = time.monotonic() - t0
                 wait_time = max(0.05, self._interval_sec - elapsed)
                 self._stop_event.wait(wait_time)
 
-    def _grab_bgr(self, sct: mss.mss, region: RectRegion) -> np.ndarray:
+    def _grab_bgr(self, sct: Optional[mss.mss], region: RectRegion) -> Optional[np.ndarray]:
+        if sct is None:
+            return capture_region(region)
         shot = sct.grab(
             {
                 "left": int(region.left),
@@ -789,19 +840,16 @@ class LocalVisionMonitor:
             }
         )
         bgra = np.asarray(shot, dtype=np.uint8)
-        return bgra[:, :, :3].copy()
+        return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
     def _process_zone(
         self,
-        sct: mss.mss,
         zone: LocalWatchZone,
-        win_session: Optional[WindowCaptureSession] = None,
+        frames: _ZoneFrames,
     ) -> LocalVisionSnapshot:
         snap = LocalVisionSnapshot(zone_id=zone.id, zone_name=zone.name, timestamp=datetime.now())
         try:
-            bgr, header_bgr, err = self._capture_zone_frames(
-                zone, sct=sct, win_session=win_session
-            )
+            bgr, header_bgr, err = frames
             if err:
                 snap.error = err
                 return snap
@@ -840,7 +888,7 @@ class LocalVisionMonitor:
                 want_orange = bool(zone.detect_orange and analysis.orange_rows > 0)
                 if want_red or want_orange:
                     h_img, w_img = bgr.shape[:2]
-                    badge_w = w_img if w_img <= 40 else min(w_img, max(28, min(42, int(w_img * 0.34))))
+                    badge_w = _badge_width(w_img)
                     if w_img > badge_w + 12:
                         names: list[str] = []
                         seen_l: set[str] = set()

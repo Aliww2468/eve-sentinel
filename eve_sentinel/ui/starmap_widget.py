@@ -8,7 +8,7 @@ import math
 import time
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -21,6 +21,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QRegion,
     QWheelEvent,
 )
 from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
@@ -137,6 +138,7 @@ class TacticalStarmapWidget(QWidget):
         self._notify_line: tuple[str, str] = ("📱 手机推送：尚无发送记录", "#94a3b8")
         self._last_critical_mono = 0.0
         self._last_slow_tick = 0.0
+        self._anim_region = QRegion()
 
         # View options
         self._mode = "smt" if self._starmap.list_layout_regions() else "local"
@@ -165,11 +167,11 @@ class TacticalStarmapWidget(QWidget):
         # Layout cache (normalized world coordinates, roughly in [0, 1])
         self._visible_ids: list[int] = []
         self._external_ids: set[int] = set()
+        self._distance_origins: frozenset[int] = frozenset()
         self._distances: dict[int, int] = {}
         self._world_pos: dict[int, QPointF] = {}
         self._world_bounds = QRectF(0.0, 0.0, 1.0, 1.0)
         self._hud_reserved_top = 0.0
-        self._label_rects: list[QRectF] = []
         self._edges: list[tuple[int, int]] = []
         self._layout_key: tuple = ()
         self._layout_gen: int = 0
@@ -184,6 +186,10 @@ class TacticalStarmapWidget(QWidget):
         self._drag_moved = False
         self._bg_cache: Optional[QPixmap] = None
         self._bg_cache_key: tuple = ()
+        self._local_points: dict[int, QPointF] = {}
+        self._local_bounds: dict[int, QRect] = {}
+        self._local_obstacles: list[QRectF] = []
+        self._local_labels: dict[int, QRectF] = {}
         self._static_smt_cache: Optional[QPixmap] = None
         self._static_smt_cache_key: tuple = ()
         self._static_smt_occupied: list[QRectF] = []
@@ -213,6 +219,7 @@ class TacticalStarmapWidget(QWidget):
         if target == self._mode:
             return
         self._mode = target
+        self._drop_render_caches()
         self._layout_key = ()
         self.reset_view(relayout=True)
 
@@ -293,11 +300,20 @@ class TacticalStarmapWidget(QWidget):
         self._ui_font_family = ui_font or "Microsoft YaHei UI"
         self._code_font_family = code_font or "Bahnschrift"
         self._ui_font_size = max(11, min(18, int(font_size)))
+        self._drop_render_caches()
+        self.update()
+
+    def _drop_render_caches(self) -> None:
+        """Keep map data but release device-sized buffers while the map is hidden."""
         self._bg_cache = None
+        self._local_points.clear()
+        self._local_bounds.clear()
+        self._local_obstacles.clear()
+        self._local_labels.clear()
         self._static_smt_cache = None
+        self._static_smt_occupied = []
         self._hud_status_cache = None
         self._legend_cache = None
-        self.update()
 
     def _ui_font(self, delta: float = 0.0, bold: bool = False) -> QFont:
         return make_smooth_font(self._ui_font_family, int(round(self._ui_font_size + delta)), bold=bold)
@@ -377,7 +393,9 @@ class TacticalStarmapWidget(QWidget):
 
     def clear_threats(self) -> None:
         self._threats.clear()
+        self._last_critical_mono = 0.0
         self._relayout(force=True)
+        self._sync_anim_timer()
 
     def active_threats(self) -> list[ThreatMarker]:
         """Active (non-clear, non-expired) threats sorted by jumps then recency."""
@@ -450,8 +468,9 @@ class TacticalStarmapWidget(QWidget):
             marker.severity = AlertSeverity.INFO
             marker.title = event.title
             marker.timestamp = event.timestamp
-            self._recompute_threat_routes()
+            self._update_route(marker)
             self._relayout()
+            self._sync_anim_timer()
             return
 
         if event.is_kill and event.severity == AlertSeverity.INFO:
@@ -487,7 +506,7 @@ class TacticalStarmapWidget(QWidget):
         if event.severity == AlertSeverity.CRITICAL and not event.is_backfill:
             self._last_critical_mono = now
 
-        self._recompute_threat_routes()
+        self._update_route(marker)
         self._relayout()
         self._sync_anim_timer()
 
@@ -547,12 +566,15 @@ class TacticalStarmapWidget(QWidget):
 
     def _recompute_threat_routes(self) -> None:
         for marker in self._threats.values():
-            jumps, loc, route = self._starmap.nearest_character_route(
-                marker.system_id, self._locations
-            )
-            marker.jumps = jumps
-            marker.nearest_character = loc.character_name if loc else None
-            marker.route = route if (jumps is not None and jumps <= 15) else []
+            self._update_route(marker)
+
+    def _update_route(self, marker: ThreatMarker) -> None:
+        jumps, loc, route = self._starmap.nearest_character_route(
+            marker.system_id, self._locations
+        )
+        marker.jumps = jumps
+        marker.nearest_character = loc.character_name if loc else None
+        marker.route = route if (jumps is not None and jumps <= 15) else []
 
     def _prune_threats(self) -> None:
         now = time.monotonic()
@@ -595,11 +617,11 @@ class TacticalStarmapWidget(QWidget):
         return regs[0][0] if regs else None
 
     def _relayout(self, force: bool = False) -> None:
-        own = self.own_system_ids()
-        self._distances = (
-            self._starmap.systems_with_distances(own, max_jumps=40) if own else {}
-        )
-        self._layout_gen += 1
+        own = frozenset(self.own_system_ids())
+        if own != self._distance_origins:
+            self._distance_origins = own
+            self._distances = self._starmap.systems_with_distances(own, max_jumps=40) if own else {}
+            self._layout_gen += 1
         if self._mode == "smt":
             self._relayout_smt(force=force)
         else:
@@ -621,6 +643,7 @@ class TacticalStarmapWidget(QWidget):
             self.update()
             return
         self._layout_key = key
+        self._layout_gen += 1
         span = max(layout.width, layout.height, 1.0)
         self._visible_ids = [n.system_id for n in layout.nodes]
         self._external_ids = {n.system_id for n in layout.nodes if n.external}
@@ -713,15 +736,29 @@ class TacticalStarmapWidget(QWidget):
             if len(ids) <= 55
             else (self.MIN_NODE_GAP * 0.78 if len(ids) <= 110 else self.MIN_NODE_GAP * 0.58)
         )
+        # Bound scratch space to 64 rows, even at 12 jumps with several pilots.
+        # Accumulate a whole iteration before moving any node (simultaneous forces).
+        push = np.empty_like(arr)
         for _ in range(95):
-            diff = arr[:, None, :] - arr[None, :, :]
-            dist = np.sqrt((diff ** 2).sum(axis=2)) + np.eye(len(ids))
-            overlap = np.clip(gap - dist, 0.0, None)
-            np.fill_diagonal(overlap, 0.0)
-            if overlap.max() < 1e-4:
+            x, y = arr.T
+            max_overlap = 0.0
+            for start in range(0, len(ids), 64):
+                block = slice(start, start + 64)
+                dist2 = (x[block, None] - x) ** 2 + (y[block, None] - y) ** 2
+                # Self pairs and identical coordinates have no direction to push.
+                i, j = np.nonzero((dist2 > 0) & (dist2 < gap * gap))
+                if not i.size:
+                    push[block] = 0
+                    continue
+                dist = np.sqrt(dist2[i, j])
+                max_overlap = max(max_overlap, gap - dist.min())
+                overlap = (gap - dist) * 0.5
+                for axis, coords in enumerate((x, y)):
+                    force = (coords[start + i] - coords[j]) / dist * overlap
+                    push[block, axis] = np.bincount(i, weights=force, minlength=len(x[block]))
+            if max_overlap < 1e-4:
                 break
-            push = (diff / dist[:, :, None]) * (overlap[:, :, None] * 0.5)
-            arr += push.sum(axis=1)
+            arr += push
             arr += (origin - arr) * 0.02  # weak spring to keep geography
         mins = arr.min(axis=0)
         span = float(max((arr.max(axis=0) - mins).max(), 1e-6))
@@ -962,20 +999,50 @@ class TacticalStarmapWidget(QWidget):
             lines.append(f"<span style='color:#c4b5fd;'>跨星域星门（双击进入 {self._region_name(s)}）</span>")
         return "<div style='padding:2px 4px;'>" + "<br>".join(lines) + "</div>"
 
+    def _animation_region(self, now: float) -> QRegion:
+        """Bound pulsing nodes, visible route segments and the critical border."""
+        viewport = self.rect()
+        region = QRegion()
+        if self._last_critical_mono > 0 and now - self._last_critical_mono < 12.0:
+            region = QRegion(viewport).subtracted(QRegion(viewport.adjusted(12, 12, -12, -12)))
+
+        def halo(sid: int) -> QRegion:
+            pt = self._screen_pos(sid)
+            if pt is None:
+                return QRegion()
+            # Largest SMT card is 96x28. Include the halo and antialiased edge.
+            rect = QRectF(pt.x() - 58, pt.y() - 32, 116, 64)
+            return QRegion(rect.toAlignedRect().intersected(viewport))
+
+        for marker in self._threats.values():
+            if marker.is_clear:
+                continue
+            if now - marker.updated_mono < 60:
+                region |= halo(marker.system_id)
+            prev = None
+            for sid in marker.route:
+                pt = self._screen_pos(sid)
+                if prev is not None and pt is not None:
+                    bounds = QRectF(prev, pt).normalized().adjusted(-5, -5, 5, 5)
+                    region |= QRegion(bounds.toAlignedRect().intersected(viewport))
+                prev = pt
+        if not region.isEmpty():
+            for sid in self.own_system_ids():
+                region |= halo(sid)
+        return region
+
     def _sync_anim_timer(self) -> None:
-        """Run smooth 30 FPS animation while visible with active threats; 0 FPS when idle/hidden."""
+        """Animate visible effects at 30 FPS. Check static markers once a second."""
         win = self.window()
         if not self.isVisible() or (win is not None and win.isMinimized()):
             if self._anim_timer.isActive():
                 self._anim_timer.stop()
             return
-        now = time.monotonic()
-        has_flash = self._last_critical_mono > 0 and (now - self._last_critical_mono) < 12.0
-        has_active_threat = any(not t.is_clear for t in self._threats.values())
-        if has_flash or has_active_threat:
-            target_ms = 33  # ~30 FPS smooth marching routes & pulsing halos
+        self._anim_region = self._animation_region(time.monotonic())
+        if not self._anim_region.isEmpty():
+            target_ms = 33
         elif self._threats:
-            target_ms = 1000  # cleared-only markers: static visuals, 1s TTL check
+            target_ms = 1000  # Age labels and expiry of static or off-map markers.
         else:
             if self._anim_timer.isActive():
                 self._anim_timer.stop()
@@ -986,27 +1053,38 @@ class TacticalStarmapWidget(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._prune_threats()
         self._sync_anim_timer()
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
         if self._anim_timer.isActive():
             self._anim_timer.stop()
+        self._drop_render_caches()
 
     def _on_anim_tick(self) -> None:
-        self._prune_threats()
-        self._sync_anim_timer()
-        if self.isVisible():
+        now = time.monotonic()
+        if self._anim_region.isEmpty() or now - self._last_slow_tick >= 1.0:
+            self._last_slow_tick = now
+            self._prune_threats()
+            self._sync_anim_timer()
             self.update()
+        else:
+            self.update(self._anim_region)
 
     # ------------------------------------------------------------------ painting
-    def paintEvent(self, _event) -> None:
-        if self._threats and not self._anim_timer.isActive():
+    def paintEvent(self, event) -> None:
+        now = time.monotonic()
+        # A pan, zoom or region change may bring an off-screen threat back into view.
+        # Keep age labels fixed between full paints so partial updates never split a glyph.
+        full = event.region() == QRegion(self.rect())
+        if self._threats and full:
             self._sync_anim_timer()
+            self._last_slow_tick = now
+        label_time = self._last_slow_tick or now
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        now = time.monotonic()
         pulse = 0.5 + 0.5 * math.sin(now * 5.0)
 
         if not self._visible_ids:
@@ -1016,19 +1094,18 @@ class TacticalStarmapWidget(QWidget):
             own_ids = set(self.own_system_ids())
             base_occupied = self._paint_smt_cached_base(p, own_ids)
             self._paint_routes(p, now)
-            self._paint_smt_dynamic_nodes(p, now, pulse, own_ids, base_occupied)
+            self._paint_smt_dynamic_nodes(p, label_time, pulse, own_ids, base_occupied)
         else:
             self._paint_background(p)
-            self._paint_edges(p)
             self._paint_routes(p, now)
-            self._paint_nodes(p, now, pulse)
+            self._paint_nodes(p, label_time, pulse, None if full else event.region())
         if self._hud_hidden_all:
             r_status = QRectF()
             r_threat = QRectF()
         else:
             r_status = self._paint_hud_status(p)
-            r_threat = self._paint_hud_threats(p, now)
-        self._paint_hud_selected(p, now)
+            r_threat = self._paint_hud_threats(p, label_time)
+        self._paint_hud_selected(p, label_time)
         self._paint_legend(p)
         self._paint_critical_flash(p, now, pulse)
         if not self._running:
@@ -1080,38 +1157,41 @@ class TacticalStarmapWidget(QWidget):
         w, h = self.width(), self.height()
         if w <= 0 or h <= 0:
             return
-        step = 48
-        ox = int(self._pan.x()) % step
-        oy = int(self._pan.y()) % step
         dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
-        key = (w, h, ox, oy, self._ui_theme, dpr)
+        key = (
+            w, h, self._pan.x(), self._pan.y(), self._zoom, self._hud_reserved_top,
+            self._layout_key, self._ui_theme, dpr,
+        )
         if self._bg_cache is None or self._bg_cache_key != key:
-            t = self._theme_palette()
             pix = self._make_hidpi_pixmap(w, h)
             bp = QPainter(pix)
-            r = QRectF(0, 0, w, h)
-            grad = QRadialGradient(r.center(), max(w, h) * 0.75)
-            grad.setColorAt(0.0, QColor(str(t["map_bg_inner"])))
-            grad.setColorAt(1.0, QColor(str(t["map_bg_outer"])))
-            bp.fillRect(r, QBrush(grad))
-            gr, gg, gb, ga = t["map_grid"]
-            bp.setPen(QPen(QColor(int(gr), int(gg), int(gb), int(ga)), 1))
-            x = ox
-            while x < w:
-                bp.drawLine(x, 0, x, h)
-                x += step
-            y = oy
-            while y < h:
-                bp.drawLine(0, y, w, y)
-                y += step
-            bp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            bp.setPen(QPen(QColor(str(t["border"])), 1))
-            bp.setBrush(Qt.BrushStyle.NoBrush)
-            bp.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+            self._draw_background(bp)
+            if self._mode == "local":
+                self._cache_local_geometry()
+                self._paint_edges(bp, self._local_points)
             bp.end()
             self._bg_cache = pix
             self._bg_cache_key = key
         p.drawPixmap(0, 0, self._bg_cache)
+
+    def _draw_background(self, p: QPainter) -> None:
+        w, h = self.width(), self.height()
+        t = self._theme_palette()
+        r = QRectF(0, 0, w, h)
+        grad = QRadialGradient(r.center(), max(w, h) * 0.75)
+        grad.setColorAt(0.0, QColor(str(t["map_bg_inner"])))
+        grad.setColorAt(1.0, QColor(str(t["map_bg_outer"])))
+        p.fillRect(r, QBrush(grad))
+        gr, gg, gb, ga = t["map_grid"]
+        p.setPen(QPen(QColor(int(gr), int(gg), int(gb), int(ga)), 1))
+        for x in range(int(self._pan.x()) % 48, w, 48):
+            p.drawLine(x, 0, x, h)
+        for y in range(int(self._pan.y()) % 48, h, 48):
+            p.drawLine(0, y, w, y)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(str(t["border"])), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
 
     def _paint_empty_hint(self, p: QPainter) -> None:
         t = self._theme_palette()
@@ -1125,11 +1205,12 @@ class TacticalStarmapWidget(QWidget):
         )
         p.setFont(self.font())
 
-    def _paint_edges(self, p: QPainter) -> None:
+    def _paint_edges(self, p: QPainter, points: Optional[dict[int, QPointF]] = None) -> None:
         t = self._theme_palette()
         edge_col = str(t["map_edge"])
+        get_pos = points.get if points is not None else self._screen_pos
         for a, b in self._edges:
-            pa, pb = self._screen_pos(a), self._screen_pos(b)
+            pa, pb = get_pos(a), get_pos(b)
             if pa is None or pb is None:
                 continue
             sa, sb = self._starmap.get(a), self._starmap.get(b)
@@ -1173,7 +1254,7 @@ class TacticalStarmapWidget(QWidget):
         if w <= 0 or h <= 0:
             return []
         dpr = round(max(1.0, float(self.devicePixelRatioF())), 2)
-        dynamic_ids = own_ids | set(self._threats.keys())
+        dynamic_ids = (own_ids | self._threats.keys()).intersection(self._world_pos)
         key = (
             w,
             h,
@@ -1193,11 +1274,12 @@ class TacticalStarmapWidget(QWidget):
             round(self._hud_reserved_top, 1),
         )
         if self._static_smt_cache is None or self._static_smt_cache_key != key:
+            # The static layer already includes the background. Avoid a second full-size pixmap.
+            self._bg_cache = None
             pix = self._make_hidpi_pixmap(w, h)
             bp = QPainter(pix)
-            bp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self._draw_background(bp)
             bp.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            self._paint_background(bp)
             self._paint_edges(bp)
             occupied = self._paint_smt_static_cards(bp, dynamic_ids)
             bp.end()
@@ -1536,7 +1618,21 @@ class TacticalStarmapWidget(QWidget):
             occupied.append(box.adjusted(-3, -2, 3, 2))
         p.setFont(self.font())
 
-    def _paint_nodes(self, p: QPainter, now: float, pulse: float) -> None:
+    def _cache_local_geometry(self) -> None:
+        """Project once per view transform, alongside the static gate edges."""
+        self._local_points = {sid: self._to_screen(pt) for sid, pt in self._world_pos.items()}
+        self._local_bounds = {}
+        self._local_obstacles = []
+        self._local_labels.clear()
+        half = self.NODE_RADIUS * max(0.8, min(1.6, math.sqrt(self._zoom))) + 2
+        for sid, pt in self._local_points.items():
+            # Clip against the largest animation halo, but place labels against the node.
+            self._local_bounds[sid] = QRectF(pt.x() - 32, pt.y() - 32, 64, 64).toAlignedRect()
+            self._local_obstacles.append(QRectF(pt.x() - half, pt.y() - half, half * 2, half * 2))
+
+    def _paint_nodes(
+        self, p: QPainter, now: float, pulse: float, dirty: Optional[QRegion] = None
+    ) -> None:
         radius = self.NODE_RADIUS * max(0.8, min(1.6, math.sqrt(self._zoom)))
         own_ids = set(self.own_system_ids())
         show_all_labels = len(self._visible_ids) <= 90 or self._zoom >= 1.6
@@ -1549,10 +1645,19 @@ class TacticalStarmapWidget(QWidget):
         node_rim = QColor("#ffffff") if is_light else QColor("#0b1017")
         label_queue: list[tuple[int, int, QPointF, SolarSystem, bool]] = []
 
-        for sid in self._visible_ids:
-            sp = self._screen_pos(sid)
+        if not self._local_labels:
+            dirty = None
+        if dirty is None:
+            self._local_labels.clear()
+        for sid, sp in self._local_points.items():
+            if dirty is not None and not dirty.intersects(self._local_bounds[sid]):
+                # A label can extend into the repaint even if its node is outside.
+                if sid not in self._local_labels:
+                    continue
+                if not dirty.intersects(self._local_labels[sid].adjusted(-4, -4, 4, 4).toAlignedRect()):
+                    continue
             s = self._starmap.get(sid)
-            if sp is None or s is None:
+            if s is None:
                 continue
             threat = self._threats.get(sid)
             is_own = sid in own_ids
@@ -1605,15 +1710,11 @@ class TacticalStarmapWidget(QWidget):
             if show_all_labels or important:
                 label_queue.append((prio, sid, sp, s, is_own))
 
-        occupied: list[QRectF] = [
-            QRectF(pt.x() - radius - 2, pt.y() - radius - 2, (radius + 2) * 2, (radius + 2) * 2)
-            for sid in self._visible_ids
-            if (pt := self._screen_pos(sid)) is not None
-        ]
+        occupied = self._local_obstacles.copy()
         # Pass 2: threat callout badges first (highest visual priority)
         for sid in self._visible_ids:
             threat = self._threats.get(sid)
-            sp = self._screen_pos(sid)
+            sp = self._local_points.get(sid)
             if threat is not None and sp is not None:
                 box = self._paint_threat_badge(p, sp, threat, radius, now, occupied)
                 occupied.append(box.adjusted(-3, -2, 3, 2))
@@ -1622,10 +1723,14 @@ class TacticalStarmapWidget(QWidget):
         label_queue.sort(key=lambda item: (item[0], self._distances.get(item[1], 99)))
         for prio, sid, sp, s, is_own in label_queue:
             important = prio <= 1
+            if dirty is not None and sid not in self._local_labels:
+                continue
             box = self._paint_node_label(
-                p, sp, s, radius, is_own, bold_font if important else base_font, occupied, important
+                p, sp, s, radius, is_own, bold_font if important else base_font, occupied, important,
+                self._local_labels.get(sid),
             )
             if box is not None:
+                self._local_labels[sid] = box
                 occupied.append(box.adjusted(-2, -1, 2, 1))
 
     def _paint_node_label(
@@ -1638,6 +1743,7 @@ class TacticalStarmapWidget(QWidget):
         font: QFont,
         occupied: list[QRectF],
         force_draw: bool,
+        chosen_rect: Optional[QRectF] = None,
     ) -> Optional[QRectF]:
         p.setFont(font)
         dist = self._distances.get(s.system_id)
@@ -1656,12 +1762,12 @@ class TacticalStarmapWidget(QWidget):
             QPointF(sp.x() - total_w / 2, sp.y() + radius + 3),
             QPointF(sp.x() - total_w / 2, sp.y() - radius - 3 - total_h),
         ]
-        chosen_rect: Optional[QRectF] = None
-        for pt in candidates:
-            cand = QRectF(pt.x(), pt.y(), total_w, total_h)
-            if not any(cand.intersects(r) for r in occupied):
-                chosen_rect = cand
-                break
+        if chosen_rect is None:
+            for pt in candidates:
+                cand = QRectF(pt.x(), pt.y(), total_w, total_h)
+                if not any(cand.intersects(r) for r in occupied):
+                    chosen_rect = cand
+                    break
         if chosen_rect is None:
             if not force_draw:
                 p.setFont(self.font())
