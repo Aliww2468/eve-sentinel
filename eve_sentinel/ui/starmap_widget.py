@@ -121,6 +121,7 @@ class TacticalStarmapWidget(QWidget):
 
     system_selected = Signal(str)  # system name
     region_changed = Signal(int)   # active region_id in SMT schematic mode
+    alert_border_changed = Signal(bool)  # True when mini alert border is lit
 
     NODE_RADIUS = 7.0
     MIN_NODE_GAP = 0.095  # minimum normalized distance between nodes after relaxation
@@ -146,6 +147,11 @@ class TacticalStarmapWidget(QWidget):
         self._last_critical_mono = 0.0
         self._last_slow_tick = 0.0
         self._anim_region = QRegion()
+        self._compact_mode = False
+        self._compact_border_min_severity = "high"
+        self._alert_border_severity: Optional[AlertSeverity] = None
+        self._alert_border_mono = 0.0
+        self._alert_border_acknowledged = False
 
         # View options
         self._mode = "smt" if self._starmap.list_layout_regions() else "local"
@@ -256,6 +262,93 @@ class TacticalStarmapWidget(QWidget):
             self._hud_status_toggle_rect = QRectF()
             self._hud_threats_toggle_rect = QRectF()
         self.update()
+
+    @property
+    def compact_mode(self) -> bool:
+        return self._compact_mode
+
+    def set_compact_mode(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag == self._compact_mode:
+            return
+        self._compact_mode = flag
+        if flag:
+            self.setMinimumSize(280, 180)
+            self._hud_status_toggle_rect = QRectF()
+            self._hud_threats_toggle_rect = QRectF()
+        else:
+            self.setMinimumSize(560, 360)
+        self._sync_anim_timer()
+        self.update()
+
+    def set_compact_border_min_severity(self, level: str) -> None:
+        self._compact_border_min_severity = (
+            "critical" if str(level or "high").lower() == "critical" else "high"
+        )
+        self._sync_alert_border_from_threats()
+        self.update()
+
+    def _min_border_rank(self) -> int:
+        return (
+            AlertSeverity.CRITICAL.rank
+            if self._compact_border_min_severity == "critical"
+            else AlertSeverity.HIGH.rank
+        )
+
+    def has_active_alert_border(self) -> bool:
+        return (
+            self._alert_border_severity is not None
+            and not self._alert_border_acknowledged
+        )
+
+    def acknowledge_alert_border(self) -> None:
+        was_active = self.has_active_alert_border()
+        self._alert_border_acknowledged = True
+        self._alert_border_severity = None
+        self._alert_border_mono = 0.0
+        self._sync_anim_timer()
+        self.update()
+        if was_active:
+            self.alert_border_changed.emit(False)
+
+    def _update_alert_border(self, severity: AlertSeverity, now: float) -> None:
+        if severity.rank < self._min_border_rank():
+            return
+        was_active = self.has_active_alert_border()
+        if (
+            self._alert_border_severity is None
+            or self._alert_border_acknowledged
+            or severity.rank >= self._alert_border_severity.rank
+        ):
+            self._alert_border_severity = severity
+        self._alert_border_mono = now
+        self._alert_border_acknowledged = False
+        if not was_active:
+            self.alert_border_changed.emit(True)
+
+    def _sync_alert_border_from_threats(self) -> None:
+        if self._alert_border_severity is None:
+            return
+        now = time.monotonic()
+        min_rank = self._min_border_rank()
+        best: Optional[AlertSeverity] = None
+        for marker in self._threats.values():
+            if not marker.is_clear and marker.severity.rank >= min_rank:
+                if best is None or marker.severity.rank > best.rank:
+                    best = marker.severity
+        in_ttl = self._alert_border_mono > 0 and (now - self._alert_border_mono) < self.threat_ttl_seconds
+        if best is not None:
+            # Preserve a higher-severity system-less Local Vision border while within TTL
+            if not (in_ttl and self._alert_border_severity.rank > best.rank):
+                self._alert_border_severity = best
+            return
+        if in_ttl and not self._threats:
+            return
+        was_active = self.has_active_alert_border()
+        self._alert_border_severity = None
+        self._alert_border_mono = 0.0
+        if was_active:
+            self.alert_border_changed.emit(False)
 
     @property
     def name_lang(self) -> str:
@@ -399,10 +492,16 @@ class TacticalStarmapWidget(QWidget):
         self.update()
 
     def clear_threats(self) -> None:
+        was_active = self.has_active_alert_border()
         self._threats.clear()
         self._last_critical_mono = 0.0
+        self._alert_border_severity = None
+        self._alert_border_mono = 0.0
+        self._alert_border_acknowledged = False
         self._relayout(force=True)
         self._sync_anim_timer()
+        if was_active:
+            self.alert_border_changed.emit(False)
 
     def active_threats(self) -> list[ThreatMarker]:
         """Active (non-clear, non-expired) threats sorted by jumps then recency."""
@@ -451,7 +550,16 @@ class TacticalStarmapWidget(QWidget):
 
     def add_alert(self, event: AlertEvent) -> None:
         """Pin an alert onto the map (intel report, local vision hit, or clear)."""
+        if not event.is_backfill and not event.is_clear and not (
+            event.is_kill and event.severity == AlertSeverity.INFO
+        ):
+            now_border = time.monotonic()
+            if event.severity == AlertSeverity.CRITICAL:
+                self._last_critical_mono = now_border
+            self._update_alert_border(event.severity, now_border)
         if not event.system_name:
+            self._sync_anim_timer()
+            self.update()
             return
         sys_obj = self._starmap.resolve_name(event.system_name)
         if sys_obj is None:
@@ -476,6 +584,7 @@ class TacticalStarmapWidget(QWidget):
             marker.title = event.title
             marker.timestamp = event.timestamp
             self._update_route(marker)
+            self._sync_alert_border_from_threats()
             self._relayout()
             self._sync_anim_timer()
             return
@@ -595,6 +704,7 @@ class TacticalStarmapWidget(QWidget):
             for sid in expired:
                 self._threats.pop(sid, None)
             self._relayout()
+        self._sync_alert_border_from_threats()
 
     # ------------------------------------------------------------------ layout
     def _focus_ids(self) -> list[int]:
@@ -1012,7 +1122,11 @@ class TacticalStarmapWidget(QWidget):
         """Bound pulsing nodes, visible route segments and the critical border."""
         viewport = self.rect()
         region = QRegion()
-        if self._last_critical_mono > 0 and now - self._last_critical_mono < 12.0:
+        if self._compact_mode and self.has_active_alert_border():
+            pulse_secs = 15.0 if self._alert_border_severity == AlertSeverity.CRITICAL else 12.0
+            if self._alert_border_mono > 0 and now - self._alert_border_mono < pulse_secs:
+                region = QRegion(viewport).subtracted(QRegion(viewport.adjusted(14, 14, -14, -14)))
+        elif self._last_critical_mono > 0 and now - self._last_critical_mono < 12.0:
             region = QRegion(viewport).subtracted(QRegion(viewport.adjusted(12, 12, -12, -12)))
 
         def halo(sid: int) -> QRegion:
@@ -1050,7 +1164,7 @@ class TacticalStarmapWidget(QWidget):
         self._anim_region = self._animation_region(time.monotonic())
         if not self._anim_region.isEmpty():
             target_ms = 33
-        elif self._threats:
+        elif self._threats or self.has_active_alert_border():
             target_ms = 1000  # Age labels and expiry of static or off-map markers.
         else:
             if self._anim_timer.isActive():
@@ -1108,14 +1222,15 @@ class TacticalStarmapWidget(QWidget):
             self._paint_background(p)
             self._paint_routes(p, now)
             self._paint_nodes(p, label_time, pulse, None if full else event.region())
-        if self._hud_hidden_all:
+        if self._hud_hidden_all or self._compact_mode:
             r_status = QRectF()
             r_threat = QRectF()
         else:
             r_status = self._paint_hud_status(p)
             r_threat = self._paint_hud_threats(p, label_time)
-        self._paint_hud_selected(p, label_time)
-        self._paint_legend(p)
+        if not self._compact_mode:
+            self._paint_hud_selected(p, label_time)
+            self._paint_legend(p)
         self._paint_critical_flash(p, now, pulse)
         if not self._running:
             self._paint_paused_watermark(p)
@@ -1140,7 +1255,7 @@ class TacticalStarmapWidget(QWidget):
         p.translate(w / 2.0, h / 2.0)
         p.rotate(-14.0)
 
-        main_px = max(26, min(58, w // 14))
+        main_px = max(18 if self._compact_mode else 26, min(58, w // (10 if self._compact_mode else 14)))
         main_font = make_smooth_font(self._ui_font_family, main_px, QFont.Weight.Bold)
         main_font.setItalic(True)
         p.setFont(main_font)
@@ -2217,6 +2332,38 @@ class TacticalStarmapWidget(QWidget):
         p.setFont(self.font())
 
     def _paint_critical_flash(self, p: QPainter, now: float, pulse: float) -> None:
+        if self._compact_mode:
+            if self.has_active_alert_border():
+                sev = self._alert_border_severity
+                is_crit = sev == AlertSeverity.CRITICAL
+                pulse_secs = 15.0 if is_crit else 12.0
+                elapsed = max(0.0, now - self._alert_border_mono)
+                color = QColor(SEVERITY_COLORS[sev])
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                if elapsed < pulse_secs:
+                    fade = max(0.35, 1.0 - (elapsed / pulse_secs) * 0.55)
+                    outer_a = int(fade * (145 + 110 * pulse))
+                    inner_a = int(fade * (45 + 85 * pulse))
+                    inner = QColor(color)
+                    inner.setAlpha(max(0, min(255, inner_a)))
+                    p.setPen(QPen(inner, 10))
+                    p.drawRoundedRect(QRectF(self.rect()).adjusted(5.0, 5.0, -5.0, -5.0), 6, 6)
+                    color.setAlpha(max(0, min(255, outer_a)))
+                    p.setPen(QPen(color, 5 if is_crit else 4))
+                    p.drawRoundedRect(QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5), 6, 6)
+                else:
+                    color.setAlpha(215 if is_crit else 175)
+                    p.setPen(QPen(color, 4 if is_crit else 3))
+                    p.drawRoundedRect(QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -2.0), 6, 6)
+                return
+            if not self._running:
+                color = QColor(SEVERITY_COLORS[AlertSeverity.CRITICAL])
+                color.setAlpha(125)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(color, 3, Qt.PenStyle.DashLine))
+                p.drawRoundedRect(QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -2.0), 6, 6)
+            return
+
         elapsed = now - self._last_critical_mono
         if self._last_critical_mono <= 0 or elapsed > 12:
             return

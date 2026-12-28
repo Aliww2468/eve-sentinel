@@ -363,6 +363,10 @@ class AppConfig:
     local_zones: list[LocalWatchZone] = field(default_factory=list)
     enabled_mods: list[str] = field(default_factory=list)
     tab_order: list[str] = field(default_factory=list)
+    compact_geometry: list[int] = field(default_factory=list)  # [x, y, w, h]
+    compact_always_on_top: bool = True
+    compact_border_min_severity: str = "high"  # "high" or "critical"
+    compact_unfocused_opacity: float = 0.85    # 0.4 .. 1.0 when cursor leaves mini window
     gamelog_dir: str = ""  # empty = auto-derive sibling `Gamelogs` next to `log_dir`
     audio: AudioConfig = field(default_factory=AudioConfig)
     notifiers: NotifiersConfig = field(default_factory=NotifiersConfig)
@@ -421,6 +425,10 @@ class AppConfig:
             "local_zones": [z.to_dict() for z in self.local_zones],
             "enabled_mods": list(self.enabled_mods),
             "tab_order": list(self.tab_order),
+            "compact_geometry": list(self.compact_geometry),
+            "compact_always_on_top": self.compact_always_on_top,
+            "compact_border_min_severity": self.compact_border_min_severity,
+            "compact_unfocused_opacity": self.compact_unfocused_opacity,
             "gamelog_dir": self.gamelog_dir,
             "audio": asdict(self.audio),
             "notifiers": {
@@ -504,6 +512,19 @@ class AppConfig:
             ],
             enabled_mods=[str(m).strip() for m in (data.get("enabled_mods") or []) if str(m).strip()],
             tab_order=[str(t).strip() for t in (data.get("tab_order") or []) if str(t).strip()],
+            compact_geometry=[
+                int(v) for v in (data.get("compact_geometry") or [])[:4]
+                if isinstance(v, (int, float))
+            ]
+            if len(data.get("compact_geometry") or []) == 4
+            else [],
+            compact_always_on_top=bool(data.get("compact_always_on_top", True)),
+            compact_border_min_severity="critical"
+            if str(data.get("compact_border_min_severity") or "high").lower() == "critical"
+            else "high",
+            compact_unfocused_opacity=max(
+                0.4, min(1.0, float(data.get("compact_unfocused_opacity", 0.85)))
+            ),
             gamelog_dir=str(data.get("gamelog_dir") or "").strip(),
             audio=_load_dc(AudioConfig, audio_raw),
             notifiers=NotifiersConfig(
