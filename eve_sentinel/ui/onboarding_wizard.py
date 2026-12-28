@@ -114,6 +114,9 @@ QFrame#OnboardingCard QListWidget {
     padding: 5px 9px;
     color: #f8fafc;
 }
+QFrame#OnboardingCard QLineEdit {
+    placeholder-text-color: #94a3b8;
+}
 QFrame#OnboardingCard QLineEdit:focus,
 QFrame#OnboardingCard QComboBox:focus,
 QFrame#OnboardingCard QSpinBox:focus,
@@ -696,7 +699,7 @@ class OnboardingWizard(QWidget):
                 )
             else:
                 pill.setStyleSheet(
-                    "background-color: #0d1016; color: #64748b; "
+                    "background-color: #0d1016; color: #94a3b8; "
                     "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px;"
                 )
 

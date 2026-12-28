@@ -29,6 +29,7 @@ from ..core.updater import (
     is_newer_version,
     normalize_version,
 )
+from .styles import set_tone
 
 
 class AnnouncementDialog(QDialog):
@@ -77,7 +78,7 @@ class AnnouncementDialog(QDialog):
         lbl_title = QLabel("📢 更新公告与历史版本日志")
         lbl_title.setStyleSheet("font-size: 16px; font-weight: 700;")
         self.lbl_status = QLabel(f"数据源：GitHub ({self._repo}) · 当前版本 v{self._current_version}")
-        self.lbl_status.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_status, "muted")
         title_box.addWidget(lbl_title)
         title_box.addWidget(self.lbl_status)
         top.addLayout(title_box, 1)
@@ -122,7 +123,7 @@ class AnnouncementDialog(QDialog):
         # Footer action bar
         bottom = QHBoxLayout()
         self.lbl_item_meta = QLabel("")
-        self.lbl_item_meta.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_item_meta, "muted")
         bottom.addWidget(self.lbl_item_meta, 1)
 
         self.btn_upgrade = QPushButton("⬇ 下载并更新到此版本")

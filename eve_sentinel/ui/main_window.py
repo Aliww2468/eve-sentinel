@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QFont,
     QIcon,
     QPainter,
+    QPalette,
     QPen,
     QPixmap,
     QRadialGradient,
@@ -101,6 +102,8 @@ from .styles import (
     install_wheel_guard,
     make_smooth_font,
     normalize_theme_key,
+    repolish,
+    set_tone,
 )
 from .update_dialog import UpdateDialog
 
@@ -266,10 +269,7 @@ class MainWindow(QMainWindow):
         top_bar.setSpacing(10)
 
         self.lbl_run_badge = QLabel("● 监控运行中")
-        self.lbl_run_badge.setStyleSheet(
-            "background-color: #14532d; color: #86efac; border: 1px solid #22c55e; "
-            "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
-        )
+        self.lbl_run_badge.setProperty("badge", "run")
         top_bar.addWidget(self.lbl_run_badge)
 
         top_bar.addStretch()
@@ -307,11 +307,6 @@ class MainWindow(QMainWindow):
         # Prominent warning banner shown whenever monitoring is paused
         self.paused_banner = QFrame()
         self.paused_banner.setObjectName("pausedWarningBanner")
-        self.paused_banner.setStyleSheet(
-            "QFrame#pausedWarningBanner { "
-            "background-color: rgba(153, 27, 27, 0.92); "
-            "border: 1px solid #f87171; border-radius: 8px; }"
-        )
         pb_row = QHBoxLayout(self.paused_banner)
         pb_row.setContentsMargins(14, 8, 12, 8)
         pb_row.setSpacing(12)
@@ -319,16 +314,8 @@ class MainWindow(QMainWindow):
             "⚠ 监控已暂停 — 当前不会检测红名、联盟报点与本地视觉进敌！"
         )
         self.lbl_paused_banner.setWordWrap(True)
-        self.lbl_paused_banner.setStyleSheet(
-            "color: #fef2f2; font-weight: 700; font-size: 13px; background: transparent; border: none;"
-        )
         self.btn_resume_banner = QPushButton("▶ 立即恢复监控")
         self.btn_resume_banner.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_resume_banner.setStyleSheet(
-            "QPushButton { background-color: #16a34a; color: #ffffff; "
-            "border: 1px solid #4ade80; border-radius: 6px; padding: 5px 14px; font-weight: 700; }"
-            "QPushButton:hover { background-color: #15803d; }"
-        )
         self.btn_resume_banner.clicked.connect(self._resume_monitoring)
         pb_row.addWidget(self.lbl_paused_banner, 1)
         pb_row.addWidget(self.btn_resume_banner)
@@ -382,9 +369,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("EVE-Sentinel 已就绪")
         self.btn_status_update = QPushButton(f"v{__version__} · 检查更新")
         self.btn_status_update.setFlat(True)
-        self.btn_status_update.setStyleSheet(
-            "color: #8b92a5; padding: 2px 8px; border: none; font-size: 12px;"
-        )
+        self.btn_status_update.setProperty("accent", "status")
         self.btn_status_update.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_status_update.clicked.connect(lambda: self._start_update_check(manual=True))
         self.statusBar().addPermanentWidget(self.btn_status_update)
@@ -446,7 +431,7 @@ class MainWindow(QMainWindow):
 
         feed_tools = QHBoxLayout()
         self.lbl_notify_receipt = QLabel("手机推送状态：尚无发送记录")
-        self.lbl_notify_receipt.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_notify_receipt, "muted")
         btn_clear_feed = QPushButton("清空记录")
         btn_clear_feed.clicked.connect(self._clear_alert_table)
         feed_tools.addWidget(self.lbl_notify_receipt, 1)
@@ -583,6 +568,7 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
         ttl_row = QWidget(menu)
+        ttl_row.setProperty("surface", "menu")
         ttl_layout = QHBoxLayout(ttl_row)
         ttl_layout.setContentsMargins(18, 4, 18, 4)
         ttl_layout.addWidget(QLabel("标记保留:"))
@@ -643,7 +629,7 @@ class MainWindow(QMainWindow):
         ch_tip = QLabel(
             "勾选你要监控的联盟 Intel / 预警频道（支持同时勾选多个；若新加入频道，点「扫描可用频道」刷新）："
         )
-        ch_tip.setStyleSheet("color: #94a3b8;")
+        set_tone(ch_tip, "muted")
         log_layout.addWidget(ch_tip)
 
         self.channel_list = QListWidget()
@@ -805,7 +791,7 @@ class MainWindow(QMainWindow):
             "修改后点击右上角「保存并应用全部设置」即可永久生效。"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #94a3b8;")
+        set_tone(hint, "muted")
         layout.addWidget(hint)
 
         # 0. Color theme & typography (unified soft-modern layout, live preview!)
@@ -1005,7 +991,7 @@ class MainWindow(QMainWindow):
         uf.addRow("更新源仓库：", repo_row)
 
         self.lbl_update_status = QLabel(f"当前版本：v{__version__}（配置目录：{get_config_path().parent}）")
-        self.lbl_update_status.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_update_status, "muted")
         self.lbl_update_status.setWordWrap(True)
         uf.addRow("版本状态：", self.lbl_update_status)
         layout.addWidget(upd_box)
@@ -1132,13 +1118,14 @@ class MainWindow(QMainWindow):
 
     def _update_log_dir_status(self) -> None:
         level, msg, _ = diagnose_eve_chatlog_dir(self.edit_log_dir.text().strip())
-        styles = {
-            "ok": "color: #4ade80; font-weight: 600;",
-            "wrong_dir": "color: #f87171; font-weight: 600;",
-            "empty": "color: #fbbf24;",
-            "missing": "color: #f87171;",
+        tones = {
+            "ok": ("success", True),
+            "wrong_dir": ("danger", True),
+            "empty": ("warning", False),
+            "missing": ("danger", False),
         }
-        self.lbl_log_dir_status.setStyleSheet(styles.get(level, "color: #f87171;"))
+        tone, strong = tones.get(level, ("danger", False))
+        set_tone(self.lbl_log_dir_status, tone, strong=strong)
         self.lbl_log_dir_status.setText(msg)
 
     def _auto_detect_log_dir(self) -> None:
@@ -1273,20 +1260,14 @@ class MainWindow(QMainWindow):
         )
 
     def _alert_row_colors(self, severity: AlertSeverity) -> tuple[QColor, QColor]:
-        is_light = bool(get_theme_palette(self._active_theme)["is_light"])
-        if is_light:
-            return {
-                AlertSeverity.CRITICAL: (QColor("#fee2e2"), QColor("#991b1b")),
-                AlertSeverity.HIGH: (QColor("#ffedd5"), QColor("#9a3412")),
-                AlertSeverity.MEDIUM: (QColor("#fef9c3"), QColor("#854d0e")),
-                AlertSeverity.INFO: (QColor("#f8fafc"), QColor("#334155")),
-            }[severity]
-        return {
-            AlertSeverity.CRITICAL: (QColor("#450a0a"), QColor("#fecaca")),
-            AlertSeverity.HIGH: (QColor("#431407"), QColor("#fed7aa")),
-            AlertSeverity.MEDIUM: (QColor("#3b2f0b"), QColor("#fef08a")),
-            AlertSeverity.INFO: (QColor("#0f172a"), QColor("#cbd5e1")),
+        key = {
+            AlertSeverity.CRITICAL: "alert_critical",
+            AlertSeverity.HIGH: "alert_high",
+            AlertSeverity.MEDIUM: "alert_medium",
+            AlertSeverity.INFO: "alert_info",
         }[severity]
+        bg, fg = get_theme_palette(self._active_theme)[key]  # type: ignore[misc]
+        return QColor(bg), QColor(fg)
 
     def _apply_visual_theme(
         self, theme: str, ui_font: str, code_font: str, font_size: int
@@ -1294,28 +1275,22 @@ class MainWindow(QMainWindow):
         resolved = normalize_theme_key(theme)
         self._active_theme = resolved
         pal = get_theme_palette(resolved)
-        is_light = bool(pal["is_light"])
 
         smooth_font = make_smooth_font(ui_font, font_size)
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.setFont(smooth_font)
+            # Rich-text links are not reachable from QSS
+            qpal = app_inst.palette()
+            qpal.setColor(QPalette.ColorRole.Link, QColor(str(pal["info"])))
+            qpal.setColor(QPalette.ColorRole.LinkVisited, QColor(str(pal["info"])))
+            app_inst.setPalette(qpal)
         self.setFont(smooth_font)
 
         self.setStyleSheet(build_stylesheet(theme=resolved, ui_font=ui_font, font_size=font_size))
         self.starmap_view.set_visual_theme(
             theme=resolved, ui_font=ui_font, code_font=code_font, font_size=font_size
         )
-        muted_col = str(pal["text_muted"])
-        if self._latest_release is None:
-            self.btn_status_update.setStyleSheet(
-                f"color: {muted_col}; padding: 2px 8px; border: none;"
-            )
-        else:
-            upd_col = "#15803d" if is_light else "#4ade80"
-            self.btn_status_update.setStyleSheet(
-                f"color: {upd_col}; font-weight: 700; padding: 2px 8px; border: none;"
-            )
         self._apply_run_badge_style(self._controller.is_running)
 
         row_h = max(28, int(font_size * 2.45))
@@ -1443,7 +1418,7 @@ class MainWindow(QMainWindow):
             else self._controller.config.update_repo
         ) or "Aliww2468/eve-sentinel"
         if manual:
-            self.lbl_update_status.setStyleSheet("color: #38bdf8;")
+            set_tone(self.lbl_update_status, "info")
             self.lbl_update_status.setText("正在检查 GitHub 新版本...")
             self.statusBar().showMessage("正在检查 GitHub 新版本...")
 
@@ -1457,7 +1432,7 @@ class MainWindow(QMainWindow):
         self._checking_update = False
         if not result.ok:
             if manual:
-                self.lbl_update_status.setStyleSheet("color: #f87171;")
+                set_tone(self.lbl_update_status, "danger")
                 self.lbl_update_status.setText(result.message)
                 QMessageBox.warning(self, "检查更新失败", result.message)
             return
@@ -1466,10 +1441,9 @@ class MainWindow(QMainWindow):
             rel = result.release
             self._latest_release = rel
             self.btn_status_update.setText(f"✦ 发现新版本 v{rel.version}（点击更新）")
-            self.btn_status_update.setStyleSheet(
-                "color: #4ade80; font-weight: 700; padding: 2px 8px; border: none; font-size: 12px;"
-            )
-            self.lbl_update_status.setStyleSheet("color: #4ade80; font-weight: 600;")
+            self.btn_status_update.setProperty("accent", "status-new")
+            repolish(self.btn_status_update)
+            set_tone(self.lbl_update_status, "success", strong=True)
             self.lbl_update_status.setText(result.message)
             skipped = self._controller.config.skipped_update_version
             if manual or (skipped != rel.version):
@@ -1482,7 +1456,7 @@ class MainWindow(QMainWindow):
                 )
                 dlg.exec()
         else:
-            self.lbl_update_status.setStyleSheet("color: #4ade80;")
+            set_tone(self.lbl_update_status, "success")
             self.lbl_update_status.setText(result.message)
             if manual:
                 QMessageBox.information(self, "检查更新", result.message)
@@ -1866,18 +1840,18 @@ class MainWindow(QMainWindow):
         guard = self._controller.is_guard_mode
         if not guard:
             suffix = f"（已备妥 {'、'.join(enabled_push)}）" if enabled_push else "（尚未配置渠道）"
-            self.lbl_notify_receipt.setStyleSheet("color: #94a3b8;")
+            set_tone(self.lbl_notify_receipt, "muted")
             self.lbl_notify_receipt.setText(f"手机推送状态：在席模式 · 未开驻守不推手机{suffix}")
-            self.starmap_view.set_notify_line(f"📱 驻守未开：在电脑前不推手机{suffix}", "#94a3b8")
+            self.starmap_view.set_notify_line(f"📱 驻守未开：在电脑前不推手机{suffix}", "muted")
         elif enabled_push:
             ch = "、".join(enabled_push)
-            self.lbl_notify_receipt.setStyleSheet("color: #fbbf24; font-weight: 600;")
+            set_tone(self.lbl_notify_receipt, "warning", strong=True)
             self.lbl_notify_receipt.setText(f"手机推送状态：● 驻守值守中 · 已激活 {ch}")
-            self.starmap_view.set_notify_line(f"📱 驻守推送已激活：{ch}", "#4ade80")
+            self.starmap_view.set_notify_line(f"📱 驻守推送已激活：{ch}", "success")
         else:
-            self.lbl_notify_receipt.setStyleSheet("color: #f87171; font-weight: 600;")
+            set_tone(self.lbl_notify_receipt, "danger", strong=True)
             self.lbl_notify_receipt.setText("手机推送状态：⚠ 已开启驻守，但尚未启用任何推送渠道！")
-            self.starmap_view.set_notify_line("⚠ 已开驻守，但尚未启用任何手机推送渠道！", "#f87171")
+            self.starmap_view.set_notify_line("⚠ 已开驻守，但尚未启用任何手机推送渠道！", "danger")
 
     def _on_zones_changed(self, _zones: list) -> None:
         # Auto-apply vision zone changes immediately so box picking takes effect right away
@@ -1894,15 +1868,8 @@ class MainWindow(QMainWindow):
             self._controller.start_monitoring()
 
     def _apply_run_badge_style(self, running: bool) -> None:
-        is_light = bool(get_theme_palette(self._active_theme)["is_light"])
-        if running:
-            bg, fg, bd = ("#dcfce7", "#166534", "#16a34a") if is_light else ("#0f1512", "#69c98c", "#1b4d30")
-        else:
-            bg, fg, bd = ("#fef3c7", "#92400e", "#d97706") if is_light else ("#1a140d", "#d9b061", "#63481c")
-        self.lbl_run_badge.setStyleSheet(
-            f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
-            "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
-        )
+        self.lbl_run_badge.setProperty("badge", "run" if running else "paused")
+        repolish(self.lbl_run_badge)
 
     def _resume_monitoring(self) -> None:
         if not self._controller.is_running:
@@ -2020,10 +1987,10 @@ class MainWindow(QMainWindow):
                 continue
             s = self._vision_latest.get(z.id)
             if not s:
-                lines.append((f"◉ {z.name}：等待首帧截图…", "#94a3b8"))
+                lines.append((f"◉ {z.name}：等待首帧截图…", "muted"))
                 continue
             if s.error:
-                lines.append((f"◉ {z.name}：错误 {s.error}", "#f87171"))
+                lines.append((f"◉ {z.name}：错误 {s.error}", "danger"))
                 continue
             cnt_txt = f"人数 {s.header_count}" if s.header_count is not None else "人数 --"
             eff_neutral = max(0, s.neutral_rows - max(0, z.self_neutral_offset))
@@ -2036,7 +2003,7 @@ class MainWindow(QMainWindow):
             lines.append((
                 f"{mark} {z.name}：{cnt_txt} · 红 {s.red_rows} / 橙 {s.orange_rows} / "
                 f"白 {eff_neutral} / 友 {s.friendly_rows}",
-                "#f87171" if danger else "#4ade80",
+                "danger" if danger else "success",
             ))
         self.starmap_view.set_vision_lines(lines)
 
@@ -2106,13 +2073,13 @@ class MainWindow(QMainWindow):
 
     def _on_notify_result(self, res: NotifyResult) -> None:
         if res.ok:
-            self.lbl_notify_receipt.setStyleSheet("color: #4ade80;")
+            set_tone(self.lbl_notify_receipt, "success")
             self.lbl_notify_receipt.setText(f"最近手机推送：✓ {res.provider} ({res.detail})")
-            self.starmap_view.set_notify_line(f"📱 推送 ✓ {res.provider}：{res.detail}", "#4ade80")
+            self.starmap_view.set_notify_line(f"📱 推送 ✓ {res.provider}：{res.detail}", "success")
         else:
-            self.lbl_notify_receipt.setStyleSheet("color: #f87171;")
+            set_tone(self.lbl_notify_receipt, "danger")
             self.lbl_notify_receipt.setText(f"最近手机推送：✗ {res.provider} ({res.detail})")
-            self.starmap_view.set_notify_line(f"📱 推送 ✗ {res.provider}：{res.detail}", "#f87171")
+            self.starmap_view.set_notify_line(f"📱 推送 ✗ {res.provider}：{res.detail}", "danger")
 
     def _on_map_search_activated(self, text: str) -> None:
         raw = (text or "").strip()

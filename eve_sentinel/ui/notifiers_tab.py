@@ -32,6 +32,7 @@ from ..config import (
 )
 from ..core.controller import SentinelController
 from ..notifiers.providers import NotifyResult
+from .styles import set_tone
 
 SEVERITY_ITEMS = [
     ("仅紧急 (本地进敌 / 0跳)", "critical"),
@@ -72,7 +73,8 @@ class NotifiersTab(QWidget):
             "可同时启用多个手机推送渠道。填完参数后可直接点各卡片里的「发送测试」，"
             "确认手机收到提醒后再点右下角「保存并应用全部设置」。"
         )
-        hint.setStyleSheet("color: #94a3b8; padding-bottom: 4px;")
+        set_tone(hint, "muted")
+        hint.setStyleSheet("padding-bottom: 4px;")
         hint.setWordWrap(True)
         outer.addWidget(hint)
 
@@ -138,7 +140,8 @@ class NotifiersTab(QWidget):
         ntfy_tip = QLabel(
             "安卓使用：安装 ntfy App（Play / F-Droid / GitHub 均可，无需谷歌服务），点「+」订阅与上方相同的 Topic 即可实时接收。"
         )
-        ntfy_tip.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        set_tone(ntfy_tip, "muted")
+        ntfy_tip.setStyleSheet("font-size: 12px;")
         ntfy_tip.setWordWrap(True)
         nf.addRow(ntfy_tip)
         layout.addWidget(ntfy_box)
@@ -281,7 +284,7 @@ class NotifiersTab(QWidget):
         btn = QPushButton("发送测试消息")
         btn.clicked.connect(lambda: self._send_test(provider_key))
         lbl = QLabel("")
-        lbl.setStyleSheet("color: #94a3b8;")
+        set_tone(lbl, "muted")
         self._status_labels[provider_key] = lbl
         row.addWidget(btn)
         row.addWidget(lbl, 1)
@@ -406,7 +409,7 @@ class NotifiersTab(QWidget):
     def _send_test(self, provider_key: str) -> None:
         lbl = self._status_labels.get(provider_key)
         if lbl:
-            lbl.setStyleSheet("color: #38bdf8;")
+            set_tone(lbl, "info")
             lbl.setText("正在发送测试消息...")
         cfg = self.collect_config()
         self._controller.test_notifier(
@@ -420,8 +423,8 @@ class NotifiersTab(QWidget):
         if not lbl:
             return
         if res.ok:
-            lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
+            set_tone(lbl, "success", strong=True)
             lbl.setText(f"✓ {res.detail}")
         else:
-            lbl.setStyleSheet("color: #f87171;")
+            set_tone(lbl, "danger")
             lbl.setText(f"✗ {res.detail}")

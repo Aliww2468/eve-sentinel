@@ -27,7 +27,14 @@ from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
 
 from ..core.starmap import SolarSystem, StarMap
 from ..models import AlertEvent, AlertSeverity, AlertSource, CharacterLocation
-from .styles import DEFAULT_THEME_KEY, get_theme_palette, make_smooth_font, normalize_theme_key
+from .styles import (
+    DEFAULT_THEME_KEY,
+    TONE_KEYS,
+    ensure_contrast,
+    get_theme_palette,
+    make_smooth_font,
+    normalize_theme_key,
+)
 
 # Official-style EVE security palette (rounded to 1 decimal)
 SEC_COLORS: list[tuple[float, str]] = [
@@ -134,7 +141,7 @@ class TacticalStarmapWidget(QWidget):
         self._muted = False
         self._guard_mode = False
         self._intel_channels: list[str] = []
-        self._notify_line: tuple[str, str] = ("📱 手机推送：尚无发送记录", "#94a3b8")
+        self._notify_line: tuple[str, str] = ("📱 手机推送：尚无发送记录", "muted")
         self._last_critical_mono = 0.0
         self._last_slow_tick = 0.0
 
@@ -943,6 +950,8 @@ class TacticalStarmapWidget(QWidget):
         s = self._starmap.get(sid)
         if s is None:
             return ""
+        pal = self._theme_palette()
+        tip_bg = str(pal["card_bg"] if pal["is_light"] else pal["pane_bg"])
         name = self._sys_name_with_alt(s)
         lines = [f"<b>{name}</b>", f"{self._region_name(s)} · 安等 {display_security(s.security):.1f}"]
         d = self._distances.get(sid)
@@ -954,12 +963,12 @@ class TacticalStarmapWidget(QWidget):
         t = self._threats.get(sid)
         if t is not None:
             age = format_age(time.monotonic() - t.updated_mono)
-            color = CLEAR_COLOR if t.is_clear else SEVERITY_COLORS[t.severity]
+            color = ensure_contrast(CLEAR_COLOR if t.is_clear else SEVERITY_COLORS[t.severity], tip_bg)
             lines.append(f"<span style='color:{color};'>{t.short_tags()} · {age}</span>")
             if t.title:
-                lines.append(f"<span style='color:#94a3b8;'>{t.title}</span>")
+                lines.append(f"<span style='color:{pal['text_muted']};'>{t.title}</span>")
         if sid in self._external_ids and self._mode == "smt":
-            lines.append(f"<span style='color:#c4b5fd;'>跨星域星门（双击进入 {self._region_name(s)}）</span>")
+            lines.append(f"<span style='color:{pal['external']};'>跨星域星门（双击进入 {self._region_name(s)}）</span>")
         return "<div style='padding:2px 4px;'>" + "<br>".join(lines) + "</div>"
 
     def _sync_anim_timer(self) -> None:
@@ -1058,7 +1067,12 @@ class TacticalStarmapWidget(QWidget):
         main_font = make_smooth_font(self._ui_font_family, main_px, QFont.Weight.Bold)
         main_font.setItalic(True)
         p.setFont(main_font)
-        p.setPen(QColor(248, 113, 113, 110))
+        t = self._theme_palette()
+        is_light = bool(t["is_light"])
+        main_col, sub_col = QColor(str(t["danger"])), QColor(str(t["warning"]))
+        main_col.setAlpha(150 if is_light else 110)
+        sub_col.setAlpha(235 if is_light else 165)
+        p.setPen(main_col)
         p.drawText(
             QRectF(-w * 0.6, -main_px * 1.1, w * 1.2, main_px * 1.4),
             Qt.AlignmentFlag.AlignCenter,
@@ -1068,7 +1082,7 @@ class TacticalStarmapWidget(QWidget):
         sub_px = max(12, min(18, main_px // 3))
         sub_font = make_smooth_font(self._ui_font_family, sub_px, QFont.Weight.DemiBold)
         p.setFont(sub_font)
-        p.setPen(QColor(251, 191, 36, 165))
+        p.setPen(sub_col)
         p.drawText(
             QRectF(-w * 0.6, main_px * 0.35, w * 1.2, sub_px * 2.0),
             Qt.AlignmentFlag.AlignCenter,
@@ -1219,7 +1233,7 @@ class TacticalStarmapWidget(QWidget):
         occupied: list[QRectF] = []
 
         ext_bg = QColor("#f3e8ff") if is_light else QColor("#1f183b")
-        ext_fg = QColor("#6d28d9") if is_light else QColor("#c4b5fd")
+        ext_fg = QColor(str(t["external"]))
         card_bg = QColor(str(t["map_card_bg"]))
         card_border = str(t["map_card_border"])
         card_near = str(t["map_card_near"])
@@ -1741,24 +1755,13 @@ class TacticalStarmapWidget(QWidget):
         p.setFont(self.font())
         return box
 
-    def _adapt_hud_color(self, color_hex: str) -> str:
-        """Darken pastel neon hues on the light theme so HUD text stays crisp and legible."""
-        if not bool(self._theme_palette()["is_light"]):
-            return color_hex
-        light_map = {
-            "#7dd3fc": "#0369a1",
-            "#38bdf8": "#0284c7",
-            "#22d3ee": "#0369a1",
-            "#4ade80": "#15803d",
-            "#fbbf24": "#b45309",
-            "#facc15": "#a16207",
-            "#c4b5fd": "#6d28d9",
-            "#e2e8f0": "#1e293b",
-            "#cbd5e1": "#334155",
-            "#94a3b8": "#475569",
-            "#64748b": "#64748b",
-        }
-        return light_map.get(color_hex.lower(), color_hex)
+    def _adapt_hud_color(self, color: str) -> str:
+        """Resolve a tone name or raw hex (mods, threat severity) to a readable HUD text color."""
+        t = self._theme_palette()
+        if color in TONE_KEYS:
+            color = str(t[TONE_KEYS[color]])
+        r, g, b, _ = t["map_hud_bg"]  # type: ignore[misc]
+        return ensure_contrast(color, QColor(r, g, b).name())
 
     def _draw_panel(
         self,
@@ -1889,7 +1892,7 @@ class TacticalStarmapWidget(QWidget):
             n_loc = len(self._locations)
             guard_tag = "驻守中" if self._guard_mode else "在席"
             pill = f"▶ 本方态势 · {guard_tag}" + (f" · {n_loc}角色" if n_loc else "")
-            color = "#fbbf24" if self._guard_mode else accent_soft
+            color = "warning" if self._guard_mode else accent_soft
             rect = self._draw_collapsed_pill(p, QPointF(12, 12), pill, color, align_right=False)
             self._hud_status_toggle_rect = rect
             return rect
@@ -1900,9 +1903,9 @@ class TacticalStarmapWidget(QWidget):
             tags.append("● 离席驻守(推手机)" if self._guard_mode else "○ 在席电脑前(不推手机)")
             if self._muted:
                 tags.append("电脑已静音")
-            lines.append(("  ·  ".join(tags), "#fbbf24" if self._guard_mode else "#4ade80"))
+            lines.append(("  ·  ".join(tags), "warning" if self._guard_mode else "success"))
         else:
-            lines.append(("○ 监控已暂停", "#fbbf24"))
+            lines.append(("○ 监控已暂停", "warning"))
 
         pal = self._theme_palette()
         self_col = str(pal.get("map_self_accent") or pal["accent"])
@@ -1918,9 +1921,9 @@ class TacticalStarmapWidget(QWidget):
                 else:
                     lines.append((f"◆ {loc.character_name} @ {loc.system_name}", self_col))
             if len(self._locations) > 5:
-                lines.append((f"… 另有 {len(self._locations) - 5} 个角色", "#94a3b8"))
+                lines.append((f"… 另有 {len(self._locations) - 5} 个角色", "muted"))
         else:
-            lines.append(("◇ 尚未定位角色（等待 Local 日志）", "#94a3b8"))
+            lines.append(("◇ 尚未定位角色（等待 Local 日志）", "muted"))
 
         if self._intel_channels:
             ch_txt = "、".join(self._intel_channels[:3])
@@ -1928,19 +1931,19 @@ class TacticalStarmapWidget(QWidget):
                 ch_txt += f" 等{len(self._intel_channels)}个"
             lines.append((f"📡 联盟频道：{ch_txt}", soft_col))
         else:
-            lines.append(("📡 联盟频道：未勾选（前往日志规则页勾选）", "#fbbf24"))
+            lines.append(("📡 联盟频道：未勾选（前往日志规则页勾选）", "warning"))
 
         if self._vision_lines:
             lines.extend(self._vision_lines[:4])
         else:
-            lines.append(("◉ 本地视觉：未启用监控区", "#64748b"))
+            lines.append(("◉ 本地视觉：未启用监控区", "muted"))
         lines.append(self._notify_line)
         if self._mod_hud_lines:
             lines.extend(self._mod_hud_lines[:5])
         if self._manual_focus_id is not None:
             fs = self._starmap.get(self._manual_focus_id)
             if fs:
-                lines.append((f"◎ 手动视角：{self._sys_name(fs)}（右键/按钮可回到我的位置）", "#c4b5fd"))
+                lines.append((f"◎ 手动视角：{self._sys_name(fs)}（右键/按钮可回到我的位置）", "external"))
         rect = self._draw_panel(p, QPointF(12, 12), "▼ 本方态势（点击收起）", lines, max_width=440)
         self._hud_status_toggle_rect = QRectF(rect.left(), rect.top(), rect.width(), 32.0)
         return rect
@@ -1952,7 +1955,7 @@ class TacticalStarmapWidget(QWidget):
                 color = SEVERITY_COLORS[threats[0].severity]
                 pill = f"◀ 威胁雷达 ({len(threats)})"
             else:
-                color = "#4ade80"
+                color = "success"
                 pill = "◀ 威胁雷达 (0)"
             rect = self._draw_collapsed_pill(
                 p, QPointF(self.width() - 12, 12), pill, color, align_right=True
@@ -1961,9 +1964,9 @@ class TacticalStarmapWidget(QWidget):
             return rect
 
         lines: list[tuple[str, str]] = []
-        title_color = "#4ade80"
+        title_color = "success"
         if not threats:
-            lines.append((f"✓ 视野内暂无威胁（威胁标记保留 {self.threat_ttl_seconds // 60} 分钟）", "#4ade80"))
+            lines.append((f"✓ 视野内暂无威胁（威胁标记保留 {self.threat_ttl_seconds // 60} 分钟）", "success"))
         else:
             top = threats[0]
             title_color = SEVERITY_COLORS[top.severity]
@@ -1983,7 +1986,7 @@ class TacticalStarmapWidget(QWidget):
                     SEVERITY_COLORS[t.severity],
                 ))
             if len(threats) > 6:
-                lines.append((f"… 另有 {len(threats) - 6} 处威胁", "#94a3b8"))
+                lines.append((f"… 另有 {len(threats) - 6} 处威胁", "muted"))
         cleared = [t for t in self._threats.values() if t.is_clear]
         if cleared:
             names = "、".join(
@@ -2008,7 +2011,7 @@ class TacticalStarmapWidget(QWidget):
             return
         name_txt = self._sys_name_with_alt(s)
         lines: list[tuple[str, str]] = [
-            (f"星域：{self._region_name(s)}  ·  安等 {display_security(s.security):.1f}", "#cbd5e1")
+            (f"星域：{self._region_name(s)}  ·  安等 {display_security(s.security):.1f}", "text")
         ]
         pal = self._theme_palette()
         self_col = str(pal.get("map_self_accent") or pal["accent"])
@@ -2029,13 +2032,13 @@ class TacticalStarmapWidget(QWidget):
                 ))
         nbs = [self._sys_name(ns) for n in s.neighbors if (ns := self._starmap.get(n))]
         if nbs:
-            lines.append((f"相邻星门：{'、'.join(nbs[:6])}", "#94a3b8"))
+            lines.append((f"相邻星门：{'、'.join(nbs[:6])}", "muted"))
         t = self._threats.get(target_id)
         if t is not None:
             c = CLEAR_COLOR if t.is_clear else SEVERITY_COLORS[t.severity]
             lines.append((f"态势：{t.short_tags()} · {format_age(now - t.updated_mono)}", c))
             if t.title:
-                lines.append((t.title, "#e2e8f0"))
+                lines.append((t.title, "text"))
 
         panel_h_est = 44 + len(lines) * 20
         self._draw_panel(

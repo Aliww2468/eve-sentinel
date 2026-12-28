@@ -29,7 +29,7 @@ class Sparkline(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width() - 4, self.height() - 6
         if len(self._pts) < 2 or w <= 0 or h <= 0:
-            p.setPen(QColor("#64748b"))
+            p.setPen(QColor("#94a3b8"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "等待赏金数据…")
             return
         xs = [t for t, _ in self._pts]
@@ -109,7 +109,7 @@ class BountyOverlay(QWidget):
                 f"<td align=right>{fmt_isk(r['rate'])}</td></tr>"
             )
         if not rows:
-            body = "<tr><td colspan=5 style='color:#64748b'>暂无赏金记录</td></tr>"
+            body = "<tr><td colspan=5 style='color:#94a3b8'>暂无赏金记录</td></tr>"
         rate = sum(r["rate"] for r in rows)
         foot = (
             f"<tr style='color:#34d399'><td>合计</td><td align=right>{tot_t}</td>"
