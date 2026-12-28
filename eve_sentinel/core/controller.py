@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Signal
 
-from ..config import AppConfig, NotifiersConfig, load_config, save_config
+from ..config import AppConfig, AudioConfig, NotifiersConfig, load_config, save_config
 from ..models import (
     AlertEvent,
     AlertSeverity,
@@ -174,9 +174,10 @@ class SentinelController(QObject):
     def apply_config(self, new_config: AppConfig, save: bool = True) -> None:
         log_dir_changed = new_config.log_dir != self.config.log_dir
         channels_changed = new_config.intel_channels != self.config.intel_channels
-        self.config = new_config
         if save:
-            save_config(self.config, path=self._config_path)
+            # Write first: a failed write must not leave a half-applied configuration behind
+            save_config(new_config, path=self._config_path)
+        self.config = new_config
 
         self.alert_engine.update_config(self.config)
         self.audio.update_config(self.config.audio)
@@ -217,8 +218,9 @@ class SentinelController(QObject):
         )
         return monitor.inspect_zone_once(zone)
 
-    def test_audio(self) -> None:
-        self.audio.test_audio(AlertSeverity.HIGH)
+    def test_audio(self, *, config: Optional[AudioConfig] = None) -> None:
+        # Keyword-only: buttons connect `clicked(bool)` directly to this method
+        self.audio.test_audio(AlertSeverity.HIGH, config=config)
 
     def trigger_simulated_alert(self, critical: bool = False) -> None:
         locs = self.alert_engine.get_locations()

@@ -103,7 +103,7 @@ class AudioManager:
         self._muted = False
         self._lock = threading.Lock()
         self._sounds = ensure_default_sounds()
-        self._tts_queue: queue.Queue[Optional[tuple[str, bool]]] = queue.Queue()
+        self._tts_queue: queue.Queue[Optional[tuple[str, bool, Optional[AudioConfig]]]] = queue.Queue()
         self._tts_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
@@ -160,11 +160,13 @@ class AudioManager:
                 urgent = event.severity == AlertSeverity.CRITICAL
                 self.speak(event.tts_text, urgent=urgent)
 
-    def play_sound(self, severity: AlertSeverity) -> None:
+    def play_sound(
+        self, severity: AlertSeverity, config: Optional[AudioConfig] = None
+    ) -> None:
         if winsound is None:
             return
         with self._lock:
-            cfg = self._config
+            cfg = config or self._config
 
         wav_path: Optional[Path] = None
         if severity == AlertSeverity.CRITICAL and cfg.custom_critical_wav:
@@ -188,7 +190,10 @@ class AudioManager:
             except Exception:
                 pass
 
-    def speak(self, text: str, urgent: bool = False) -> None:
+    def speak(
+        self, text: str, urgent: bool = False, config: Optional[AudioConfig] = None
+    ) -> None:
+        """Queue an announcement; `config` overrides the live settings for this item only."""
         if not text.strip():
             return
         if urgent:
@@ -198,7 +203,7 @@ class AudioManager:
                     self._tts_queue.get_nowait()
                 except queue.Empty:
                     break
-        self._tts_queue.put((text.strip(), urgent))
+        self._tts_queue.put((text.strip(), urgent, config))
 
     def speak_text(self, text: str, severity: AlertSeverity = AlertSeverity.HIGH) -> None:
         """Public helper for Mods to announce TTS while respecting mute/audio config."""
@@ -228,9 +233,21 @@ class AudioManager:
                     pass
         self.play_sound(severity)
 
-    def test_audio(self, severity: AlertSeverity = AlertSeverity.HIGH) -> None:
-        self.play_sound(severity)
-        self.speak("EVE Sentinel 预警语音测试正常，随时准备守护你的星系", urgent=True)
+    def test_audio(
+        self,
+        severity: AlertSeverity = AlertSeverity.HIGH,
+        config: Optional[AudioConfig] = None,
+    ) -> None:
+        """Play a sample. With `config`, audition those unsaved settings (including their
+        switches) without touching the live configuration."""
+        if config is not None and (self.is_muted() or not config.enabled):
+            return
+        if config is None or config.sound_enabled:
+            self.play_sound(severity, config)
+        if config is None or config.tts_enabled:
+            self.speak(
+                "EVE Sentinel 预警语音测试正常，随时准备守护你的星系", urgent=True, config=config
+            )
 
     def _tts_worker(self) -> None:
         voice = None
@@ -246,9 +263,9 @@ class AudioManager:
                     continue
                 if item is None:
                     break
-                text, urgent = item
+                text, urgent, override = item
                 with self._lock:
-                    cfg = self._config
+                    cfg = override or self._config
                     muted = self._muted
                 if muted or not cfg.enabled or not cfg.tts_enabled:
                     continue

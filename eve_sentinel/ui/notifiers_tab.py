@@ -71,7 +71,7 @@ class NotifiersTab(QWidget):
 
         hint = QLabel(
             "可同时启用多个手机推送渠道。填完参数后可直接点各卡片里的「发送测试」，"
-            "确认手机收到提醒后再点右下角「保存并应用全部设置」。"
+            "确认手机收到提醒后再点窗口右上角「保存并应用全部设置」。"
         )
         set_tone(hint, "muted")
         hint.setStyleSheet("padding-bottom: 4px;")

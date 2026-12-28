@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import threading
@@ -107,6 +108,17 @@ from .styles import (
 )
 from .update_dialog import UpdateDialog
 
+# Written on their own as soon as they change (zone editor, tab bar, Mod center, dialogs),
+# so they never count as unsaved edits
+AUTO_SAVED_CONFIG_KEYS = (
+    "local_zones",
+    "tab_order",
+    "enabled_mods",
+    "skipped_update_version",
+    "last_read_announcement_id",
+    "onboarding_completed",
+)
+
 
 def create_sentinel_icon() -> QIcon:
     """Draw a crisp multi-resolution tactical radar icon (16..256px) for Windows taskbar & tray."""
@@ -206,6 +218,8 @@ class MainWindow(QMainWindow):
         self._applying_tab_order = False
         self._tour_overlay: Optional[SpotlightTourOverlay] = None
         self._wizard_overlay: Optional[OnboardingWizard] = None
+        # Settings as shown right after load / save; None until the window is fully built
+        self._saved_ui_state: Optional[dict[str, object]] = None
         self._paused_since: Optional[float] = None
         self._last_pause_remind_ts: float = 0.0
         self._paused_timer = QTimer(self)
@@ -240,6 +254,8 @@ class MainWindow(QMainWindow):
         else:
             self._on_running_changed(False)
         self._sync_hud_from_config()
+        self._connect_unsaved_tracking()
+        self._mark_ui_saved()
         self.update_check_done.connect(self._on_update_check_done)
         self.announcement_feed_done.connect(self._on_announcement_feed_done)
 
@@ -291,6 +307,12 @@ class MainWindow(QMainWindow):
         )
         self.btn_guard.toggled.connect(self._on_guard_toggled)
         top_bar.addWidget(self.btn_guard)
+
+        self.lbl_unsaved = QLabel("有未保存的更改")
+        set_tone(self.lbl_unsaved, "warning", strong=True)
+        self.lbl_unsaved.setStyleSheet("font-size: 12px;")
+        self.lbl_unsaved.setVisible(False)
+        top_bar.addWidget(self.lbl_unsaved)
 
         self.btn_save_all = QPushButton("保存并应用全部设置")
         self.btn_save_all.setProperty("accent", "primary")
@@ -794,9 +816,10 @@ class MainWindow(QMainWindow):
         set_tone(hint, "muted")
         layout.addWidget(hint)
 
-        # 0. Color theme & typography (unified soft-modern layout, live preview!)
-        theme_box = QGroupBox("界面色彩主题与字体（固定柔和现代布局 · 切换即实时预览）")
+        # 1. Appearance: theme, typography and name language (live preview)
+        theme_box = QGroupBox("外观（切换即实时预览）")
         tf = QFormLayout(theme_box)
+        tf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
 
         self.combo_ui_theme = QComboBox()
         for key, meta in THEME_PRESETS.items():
@@ -837,20 +860,24 @@ class MainWindow(QMainWindow):
         self.spin_ui_font_size.setValue(cfg.ui_font_size)
         self.spin_ui_font_size.valueChanged.connect(self._preview_visual_theme)
 
-        font_row.addWidget(QLabel("界面字体:"))
         font_row.addWidget(self.combo_ui_font)
-        font_row.addSpacing(10)
-        font_row.addWidget(QLabel("星系/数字:"))
-        font_row.addWidget(self.combo_code_font)
         font_row.addSpacing(10)
         font_row.addWidget(QLabel("字号:"))
         font_row.addWidget(self.spin_ui_font_size)
         font_row.addStretch()
-        tf.addRow("字体与字号：", font_row)
+        tf.addRow("界面字体：", font_row)
+        tf.addRow("星系/数字字体：", self.combo_code_font)
+
+        self.combo_name_lang = QComboBox()
+        self.combo_name_lang.addItem("中文优先（官中星系/星域名，如 吉他 · 伏尔戈）", "zh")
+        self.combo_name_lang.addItem("英文原名（如 Jita · The Forge）", "en")
+        self.combo_name_lang.setCurrentIndex(1 if cfg.system_name_lang == "en" else 0)
+        self.combo_name_lang.currentIndexChanged.connect(self._on_settings_name_lang_changed)
+        tf.addRow("星系/星域名称语言：", self.combo_name_lang)
         layout.addWidget(theme_box)
 
-        # 1. Window & startup behavior
-        win_box = QGroupBox("窗口关闭与启动默认行为")
+        # 2. Startup, close button & background reminders
+        win_box = QGroupBox("启动与后台提醒")
         wf = QFormLayout(win_box)
 
         self.chk_min_tray = QCheckBox("点击窗口右上角关闭 (×) 时最小化到系统托盘（不勾选则直接退出程序）")
@@ -876,22 +903,16 @@ class MainWindow(QMainWindow):
         wf.addRow("暂停提醒：", self.chk_pause_reminder)
         layout.addWidget(win_box)
 
-        # 2. Starmap defaults
-        map_box = QGroupBox("主界面星图默认偏好")
+        # 3. Starmap defaults
+        map_box = QGroupBox("星图")
         mf = QFormLayout(map_box)
+        mf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
 
         self.combo_def_map_mode = QComboBox()
         self.combo_def_map_mode.addItem("规整星域图（SMT / DOTLAN 方框风格）", "smt")
         self.combo_def_map_mode.addItem("周边星门图（原版 N 跳星门图）", "local")
         self.combo_def_map_mode.setCurrentIndex(1 if cfg.default_map_mode == "local" else 0)
         mf.addRow("默认星图视图：", self.combo_def_map_mode)
-
-        self.combo_name_lang = QComboBox()
-        self.combo_name_lang.addItem("中文优先（官中星系/星域名，如 吉他 · 伏尔戈）", "zh")
-        self.combo_name_lang.addItem("英文原名（如 Jita · The Forge）", "en")
-        self.combo_name_lang.setCurrentIndex(1 if cfg.system_name_lang == "en" else 0)
-        self.combo_name_lang.currentIndexChanged.connect(self._on_settings_name_lang_changed)
-        mf.addRow("星系/星域名称语言：", self.combo_name_lang)
 
         self.combo_def_region = QComboBox()
         self.combo_def_region.setMinimumWidth(220)
@@ -922,27 +943,24 @@ class MainWindow(QMainWindow):
         zoom_row.addSpacing(14)
         zoom_row.addWidget(QLabel("周边图默认视野:"))
         zoom_row.addWidget(self.spin_def_jump_range)
-        zoom_row.addSpacing(14)
-        zoom_row.addWidget(QLabel("威胁标记保留:"))
-        zoom_row.addWidget(self.spin_def_ttl)
         zoom_row.addStretch()
         mf.addRow("视野与缩放：", zoom_row)
+        mf.addRow("威胁标记保留：", self.spin_def_ttl)
 
-        hud_row = QHBoxLayout()
+        hud_row = QVBoxLayout()
         self.chk_show_hud_status = QCheckBox("默认展开左上「本方态势」卡片")
         self.chk_show_hud_status.setChecked(cfg.show_hud_status)
         self.chk_show_hud_threats = QCheckBox("默认展开右上「威胁雷达」卡片（不勾选则默认收起为小角标）")
         self.chk_show_hud_threats.setChecked(cfg.show_hud_threats)
         hud_row.addWidget(self.chk_show_hud_status)
-        hud_row.addSpacing(12)
         hud_row.addWidget(self.chk_show_hud_threats)
-        hud_row.addStretch()
         mf.addRow("星图浮层：", hud_row)
         layout.addWidget(map_box)
 
-        # 3. Default template for newly created Local watch zones
-        zone_box = QGroupBox("新增 Local 监控区的默认参数模板")
+        # 4. Default template for newly created Local watch zones
+        zone_box = QGroupBox("监控默认值（用于新增的 Local 监控区）")
         zf = QFormLayout(zone_box)
+        zf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
 
         self.combo_def_cap = QComboBox()
         self.combo_def_cap.addItem("桌面捕捉（按屏幕固定坐标 · mss）", "desktop")
@@ -966,8 +984,8 @@ class MainWindow(QMainWindow):
         zf.addRow("默认识别参数：", ztune_row)
         layout.addWidget(zone_box)
 
-        # 4. Auto-update (GitHub Releases)
-        upd_box = QGroupBox("软件自动更新（GitHub Releases）")
+        # 5. Auto-update (GitHub Releases)
+        upd_box = QGroupBox("更新")
         uf = QFormLayout(upd_box)
 
         self.chk_auto_update = QCheckBox("启动时自动检查 GitHub 新版本并弹窗提示下载更新")
@@ -996,7 +1014,7 @@ class MainWindow(QMainWindow):
         uf.addRow("版本状态：", self.lbl_update_status)
         layout.addWidget(upd_box)
 
-        # 5. Utility actions
+        # Utility actions
         act_row = QHBoxLayout()
         btn_reset_def = QPushButton("恢复本页默认推荐值")
         btn_reset_def.clicked.connect(self._reset_general_defaults)
@@ -1006,15 +1024,11 @@ class MainWindow(QMainWindow):
         btn_replay_wiz.clicked.connect(lambda: self._open_onboarding_wizard(manual=True))
         btn_replay_tour = QPushButton("🔦 主界面高亮导览")
         btn_replay_tour.clicked.connect(self._start_spotlight_tour)
-        btn_apply_now = QPushButton("立即保存并应用")
-        btn_apply_now.setProperty("accent", "primary")
-        btn_apply_now.clicked.connect(self._save_all_settings)
         act_row.addWidget(btn_reset_def)
         act_row.addWidget(btn_open_cfg)
         act_row.addWidget(btn_replay_wiz)
         act_row.addWidget(btn_replay_tour)
         act_row.addStretch()
-        act_row.addWidget(btn_apply_now)
         layout.addLayout(act_row)
 
         layout.addStretch()
@@ -1057,9 +1071,9 @@ class MainWindow(QMainWindow):
         self._controller.mods_changed.connect(self._sync_mod_tabs)
         self._controller.mod_hud_changed.connect(self._refresh_mod_hud)
 
-    def _scan_channels_to_list(self) -> None:
+    def _scan_channels_to_list(self, use_config_selection: bool = False) -> None:
         selected = set(c.lower() for c in self._get_checked_channels())
-        if not selected:
+        if use_config_selection or not selected:
             selected = set(c.lower() for c in self._controller.config.intel_channels)
 
         found = self._controller.discover_available_channels(self.edit_log_dir.text().strip())
@@ -1087,6 +1101,7 @@ class MainWindow(QMainWindow):
                 Qt.CheckState.Checked if ch.lower() in selected else Qt.CheckState.Unchecked
             )
             self.channel_list.addItem(item)
+        self._refresh_unsaved_hint()
 
         if not selected and ordered:
             self.statusBar().showMessage(
@@ -1106,6 +1121,7 @@ class MainWindow(QMainWindow):
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(Qt.CheckState.Checked)
         self.channel_list.insertItem(0, item)
+        self._refresh_unsaved_hint()
         self.edit_custom_ch.clear()
 
     def _get_checked_channels(self) -> list[str]:
@@ -1217,24 +1233,79 @@ class MainWindow(QMainWindow):
             enabled_mods=self._controller.mod_manager.enabled_mod_ids(),
             tab_order=list(self._controller.config.tab_order),
             gamelog_dir=self._controller.config.gamelog_dir,
-            audio=AudioConfig(
-                enabled=self.chk_audio_en.isChecked(),
-                sound_enabled=self.chk_sound_en.isChecked(),
-                tts_enabled=self.chk_tts_en.isChecked(),
-                tts_rate=self.spin_tts_rate.value(),
-                tts_volume=self.spin_tts_vol.value(),
-                speak_medium=self.chk_speak_med.isChecked(),
-                custom_critical_wav=self.edit_crit_wav.text().strip(),
-                custom_high_wav=self.edit_high_wav.text().strip(),
-            ),
+            audio=self._collect_audio_config(),
             notifiers=self.notifiers_tab.collect_config(),
+        )
+
+    def _collect_audio_config(self) -> AudioConfig:
+        return AudioConfig(
+            enabled=self.chk_audio_en.isChecked(),
+            sound_enabled=self.chk_sound_en.isChecked(),
+            tts_enabled=self.chk_tts_en.isChecked(),
+            tts_rate=self.spin_tts_rate.value(),
+            tts_volume=self.spin_tts_vol.value(),
+            speak_medium=self.chk_speak_med.isChecked(),
+            custom_critical_wav=self.edit_crit_wav.text().strip(),
+            custom_high_wav=self.edit_high_wav.text().strip(),
         )
 
     def _save_all_settings(self) -> None:
         new_cfg = self._collect_full_config()
-        self._controller.apply_config(new_cfg, save=True)
+        try:
+            self._controller.apply_config(new_cfg, save=True)
+        except OSError as exc:
+            reason = f"配置没有写入，更改仍未保存：{exc}"
+            self.lbl_unsaved.setToolTip(reason)
+            self.statusBar().showMessage(reason)
+            QMessageBox.warning(self, "保存失败", reason)
+            return
         self._apply_general_prefs_to_runtime(new_cfg, apply_view_defaults=False)
         self._sync_hud_from_config()
+        self._mark_ui_saved()
+
+    def _save_config_fields(self, **changes: object) -> bool:
+        """Persist only the given fields, leaving unsaved edits on the settings pages alone."""
+        new_cfg = replace(self._controller.config, **changes)
+        try:
+            self._controller.apply_config(new_cfg, save=True)
+        except OSError as exc:
+            # Still take effect for this session; the next successful save writes it
+            self._controller.apply_config(new_cfg, save=False)
+            self.statusBar().showMessage(f"已在本次运行中生效，但配置写入失败：{exc}")
+            return False
+        return True
+
+    def _collect_ui_state(self) -> dict[str, object]:
+        """Everything the save button is responsible for, in a comparable form."""
+        state = self._collect_full_config().to_dict()
+        for key in AUTO_SAVED_CONFIG_KEYS:
+            state.pop(key, None)
+        # Rescanning may reorder the channel list without changing the selection
+        state["intel_channels"] = sorted(state["intel_channels"])
+        return state
+
+    def _connect_unsaved_tracking(self) -> None:
+        for tab in (self.general_settings_tab, self.intel_rules_tab, self.notifiers_tab):
+            for signal in (
+                *(w.toggled for w in tab.findChildren(QCheckBox)),
+                *(w.currentIndexChanged for w in tab.findChildren(QComboBox)),
+                *(w.valueChanged for w in tab.findChildren(QSpinBox)),
+                *(w.valueChanged for w in tab.findChildren(QDoubleSpinBox)),
+                *(w.textChanged for w in tab.findChildren(QLineEdit)),
+                *(w.textChanged for w in tab.findChildren(QPlainTextEdit)),
+            ):
+                signal.connect(self._refresh_unsaved_hint)
+        self.channel_list.itemChanged.connect(self._refresh_unsaved_hint)
+
+    def _mark_ui_saved(self) -> None:
+        # Compare against the widgets, not the file: out-of-range legacy values are clamped on load
+        self._saved_ui_state = self._collect_ui_state()
+        self.lbl_unsaved.setToolTip("")
+        self._refresh_unsaved_hint()
+
+    def _refresh_unsaved_hint(self, *_args: object) -> None:
+        if self._saved_ui_state is not None:
+            self.lbl_unsaved.setVisible(self._collect_ui_state() != self._saved_ui_state)
 
     def _apply_general_prefs_to_runtime(
         self, cfg: AppConfig, apply_view_defaults: bool = False
@@ -1314,12 +1385,13 @@ class MainWindow(QMainWindow):
         nxt = "en" if self.starmap_view.name_lang == "zh" else "zh"
         self._apply_system_name_lang(nxt, sync_settings_combo=True)
         # Persist immediately so switching from the starmap toolbar survives restart
-        new_cfg = self._collect_full_config()
-        new_cfg.system_name_lang = nxt
-        self._controller.apply_config(new_cfg, save=True)
-        self.statusBar().showMessage(
-            "已切换为中文星系/星域名显示" if nxt == "zh" else "已切换为英文星系/星域名显示"
-        )
+        if self._save_config_fields(system_name_lang=nxt):
+            if self._saved_ui_state is not None:
+                self._saved_ui_state["system_name_lang"] = nxt
+            self.statusBar().showMessage(
+                "已切换为中文星系/星域名显示" if nxt == "zh" else "已切换为英文星系/星域名显示"
+            )
+        self._refresh_unsaved_hint()
 
     def _on_settings_name_lang_changed(self) -> None:
         lang = str(self.combo_name_lang.currentData() or "zh")
@@ -1382,6 +1454,7 @@ class MainWindow(QMainWindow):
         self.chk_auto_start.setChecked(defaults.auto_start_monitoring)
         self.chk_def_guard.setChecked(defaults.default_guard_mode)
         self.chk_tray_toast.setChecked(defaults.show_tray_toast)
+        self.chk_pause_reminder.setChecked(defaults.pause_reminder_enabled)
         self.chk_auto_update.setChecked(defaults.auto_check_updates)
         self.edit_update_repo.setText(defaults.update_repo)
         self.combo_def_map_mode.setCurrentIndex(1 if defaults.default_map_mode == "local" else 0)
@@ -1401,7 +1474,7 @@ class MainWindow(QMainWindow):
         self.combo_def_cap.setCurrentIndex(1 if defaults.default_capture_mode == "window" else 0)
         self.spin_def_offset.setValue(defaults.default_self_neutral_offset)
         self.spin_def_confirm.setValue(defaults.default_confirm_frames)
-        self.statusBar().showMessage("已恢复通用设置默认值（点击「保存并应用」写入配置）")
+        self.statusBar().showMessage("已恢复通用设置默认值（点击右上角「保存并应用全部设置」写入配置）")
 
     def _open_config_dir(self) -> None:
         cfg_dir = get_config_path().parent
@@ -1462,10 +1535,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "检查更新", result.message)
 
     def _skip_update_version(self, ver: str) -> None:
-        cfg = self._collect_full_config()
-        cfg.skipped_update_version = ver
-        self._controller.apply_config(cfg, save=True)
-        self.statusBar().showMessage(f"已跳过 v{ver} 的自动更新提醒")
+        if self._save_config_fields(skipped_update_version=ver):
+            self.statusBar().showMessage(f"已跳过 v{ver} 的自动更新提醒")
 
     def _start_silent_announcement_fetch(self) -> None:
         repo = (
@@ -1502,9 +1573,7 @@ class MainWindow(QMainWindow):
     def _mark_announcement_read(self, feed: AnnouncementFeed) -> None:
         self._announcement_feed = feed
         if feed.fingerprint and feed.fingerprint != self._controller.config.last_read_announcement_id:
-            cfg = self._collect_full_config()
-            cfg.last_read_announcement_id = feed.fingerprint
-            self._controller.apply_config(cfg, save=True)
+            self._save_config_fields(last_read_announcement_id=feed.fingerprint)
         self._update_announcement_badge()
 
     def _open_upgrade_for_release(self, rel: ReleaseInfo) -> None:
@@ -1630,11 +1699,19 @@ class MainWindow(QMainWindow):
     def _sync_ui_after_onboarding(self) -> None:
         cfg = self._controller.config
         self.edit_log_dir.setText(cfg.log_dir)
-        self._scan_channels_to_list()
+        self._scan_channels_to_list(use_config_selection=True)
         self.spin_jumps_high.setValue(cfg.alert_jumps_high)
         self.vision_tab.set_zones(cfg.local_zones)
         self.notifiers_tab.sync_from_config(cfg.notifiers)
         self._sync_hud_from_config()
+        # The wizard saved exactly these; edits to other settings are still pending
+        if self._saved_ui_state is not None:
+            state = self._collect_ui_state()
+            for key in ("log_dir", "intel_channels", "alert_jumps_high"):
+                self._saved_ui_state[key] = state[key]
+            for key in ("bark", "ntfy"):
+                self._saved_ui_state["notifiers"][key] = state["notifiers"][key]
+        self._refresh_unsaved_hint()
 
     def _start_spotlight_tour(self) -> None:
         if self._wizard_overlay is not None:
@@ -1853,13 +1930,21 @@ class MainWindow(QMainWindow):
             self.lbl_notify_receipt.setText("手机推送状态：⚠ 已开启驻守，但尚未启用任何推送渠道！")
             self.starmap_view.set_notify_line("⚠ 已开驻守，但尚未启用任何手机推送渠道！", "danger")
 
-    def _on_zones_changed(self, _zones: list) -> None:
+    def _on_zones_changed(self, zones: list) -> None:
         # Auto-apply vision zone changes immediately so box picking takes effect right away
-        self._save_all_settings()
+        self._save_config_fields(local_zones=zones)
+        self._sync_hud_from_config()
 
     def _test_audio_live(self) -> None:
-        self._save_all_settings()
-        self._controller.test_audio()
+        audio = self._collect_audio_config()
+        if self._controller.audio.is_muted():
+            message = "当前已静音，没有播放测试声音；请先恢复声音"
+        elif not audio.enabled or not (audio.sound_enabled or audio.tts_enabled):
+            message = "声音提醒已关闭，没有播放测试声音；请先勾选对应开关"
+        else:
+            self._controller.test_audio(config=audio)
+            message = "正在按当前界面设置试听（不会保存设置）"
+        self.statusBar().showMessage(message)
 
     def _toggle_running(self) -> None:
         if self._controller.is_running:
