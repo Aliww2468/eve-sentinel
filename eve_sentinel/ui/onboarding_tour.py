@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .icons import refresh_icons, set_icon
 from .styles import get_theme_palette
 
 
@@ -210,10 +211,12 @@ class SpotlightTourOverlay(QWidget):
 
         self.btn_prev = QPushButton("上一步")
         self.btn_prev.setStyleSheet(sec_btn_ss)
+        set_icon(self.btn_prev, "arrow-left")
         self.btn_prev.clicked.connect(self.prev_step)
 
-        self.btn_next = QPushButton("下一步 →")
+        self.btn_next = QPushButton("下一步")
         self.btn_next.setStyleSheet(pri_btn_ss)
+        set_icon(self.btn_next, "arrow-right", trailing=True)
         self.btn_next.clicked.connect(self.next_step)
 
         btns.addWidget(self.btn_skip)
@@ -221,6 +224,7 @@ class SpotlightTourOverlay(QWidget):
         btns.addWidget(self.btn_prev)
         btns.addWidget(self.btn_next)
         lay.addLayout(btns)
+        refresh_icons(self.card)
 
     def _show_step(self, index: int) -> None:
         if not self._steps:
@@ -239,7 +243,8 @@ class SpotlightTourOverlay(QWidget):
         self.lbl_desc.setText(step.description)
         self.btn_prev.setEnabled(self._index > 0)
         is_last = self._index == len(self._steps) - 1
-        self.btn_next.setText("完成导览 ✓" if is_last else "下一步 →")
+        self.btn_next.setText("完成导览" if is_last else "下一步")
+        set_icon(self.btn_next, "check" if is_last else "arrow-right", trailing=True)
 
         self._recompute_layout()
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)

@@ -29,6 +29,7 @@ from ..core.updater import (
     is_newer_version,
     normalize_version,
 )
+from .icons import IconLabel, refresh_icons, set_icon, set_item_icon
 from .styles import set_tone
 
 
@@ -75,7 +76,7 @@ class AnnouncementDialog(QDialog):
         top = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        lbl_title = QLabel("📢 更新公告与历史版本日志")
+        lbl_title = IconLabel("megaphone", "更新公告与历史版本日志")
         lbl_title.setStyleSheet("font-size: 16px; font-weight: 700;")
         self.lbl_status = QLabel(f"数据源：GitHub ({self._repo}) · 当前版本 v{self._current_version}")
         set_tone(self.lbl_status, "muted")
@@ -83,7 +84,8 @@ class AnnouncementDialog(QDialog):
         title_box.addWidget(self.lbl_status)
         top.addLayout(title_box, 1)
 
-        self.btn_refresh = QPushButton("🔄 从 GitHub 刷新")
+        self.btn_refresh = QPushButton("从 GitHub 刷新")
+        set_icon(self.btn_refresh, "refresh")
         self.btn_refresh.setProperty("accent", "primary")
         self.btn_refresh.clicked.connect(self.refresh_from_github)
         btn_open_gh = QPushButton("GitHub Releases 页面")
@@ -126,7 +128,8 @@ class AnnouncementDialog(QDialog):
         set_tone(self.lbl_item_meta, "muted")
         bottom.addWidget(self.lbl_item_meta, 1)
 
-        self.btn_upgrade = QPushButton("⬇ 下载并更新到此版本")
+        self.btn_upgrade = QPushButton("下载并更新到此版本")
+        set_icon(self.btn_upgrade, "download")
         self.btn_upgrade.setProperty("accent", "primary")
         self.btn_upgrade.setVisible(False)
         self.btn_upgrade.clicked.connect(self._trigger_upgrade)
@@ -136,7 +139,7 @@ class AnnouncementDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         bottom.addWidget(btn_close)
         root.addLayout(bottom)
-
+        refresh_icons(self)
 
     def refresh_from_github(self) -> None:
         if self._fetching:
@@ -155,7 +158,7 @@ class AnnouncementDialog(QDialog):
     def _apply_feed(self, feed: AnnouncementFeed) -> None:
         self._fetching = False
         self.btn_refresh.setEnabled(True)
-        self.btn_refresh.setText("🔄 从 GitHub 刷新")
+        self.btn_refresh.setText("从 GitHub 刷新")
         self._feed = feed
         self.lbl_status.setText(
             f"数据源：GitHub ({feed.repo}) · 当前 v{self._current_version} · {feed.message}"
@@ -167,7 +170,8 @@ class AnnouncementDialog(QDialog):
         self.entry_list.clear()
 
         if feed.pinned_markdown.strip():
-            item = QListWidgetItem("📌 置顶公告 & 更新总览")
+            item = QListWidgetItem("置顶公告 & 更新总览")
+            set_item_icon(item, "pin", "info")
             item.setData(Qt.ItemDataRole.UserRole, ("pinned", None))
             self.entry_list.addItem(item)
 
@@ -176,15 +180,16 @@ class AnnouncementDialog(QDialog):
             is_cur = normalize_version(rel.version) == self._current_version
             is_new = is_newer_version(rel.version, self._current_version)
             if idx == 0 and is_new:
-                badge = "★ 新版"
+                badge, icon, tone = "新版", "star", "success"
             elif is_cur:
-                badge = "● 当前"
+                badge, icon, tone = "当前", "check-circle", "info"
             elif idx == 0:
-                badge = "✦ 最新"
+                badge, icon, tone = "最新", "star", "info"
             else:
-                badge = "○ 历史"
+                badge, icon, tone = "历史", "clock", "muted"
             label = f"{badge}  v{rel.version}" + (f"  ({date_txt})" if date_txt else "")
             item = QListWidgetItem(label)
+            set_item_icon(item, icon, tone)
             item.setData(Qt.ItemDataRole.UserRole, ("release", rel))
             self.entry_list.addItem(item)
 

@@ -30,6 +30,7 @@ from ..core.updater import (
     launch_installer_and_upgrade,
     relaunch_current_app,
 )
+from .icons import refresh_icons, set_icon
 from .styles import set_tone
 
 
@@ -95,7 +96,7 @@ class UpdateDialog(QDialog):
             meta_parts.append(f"发布时间：{self._release.published_at[:10]}")
         if self._release.patch_name:
             meta_parts.append(
-                f"⚡ 增量补丁：{self._release.patch_name}（{_format_size(self._release.patch_size)}）"
+                f"增量补丁：{self._release.patch_name}（{_format_size(self._release.patch_size)}）"
             )
         if self._release.installer_name:
             meta_parts.append(
@@ -119,8 +120,9 @@ class UpdateDialog(QDialog):
         layout.addWidget(self.notes_box, 1)
 
         self.chk_use_patch = QCheckBox(
-            f"⚡ 使用增量极速更新（仅 {_format_size(self._release.patch_size)}，秒级完成；不勾选则下载全量安装包）"
+            f"使用增量极速更新（仅 {_format_size(self._release.patch_size)}，秒级完成；不勾选则下载全量安装包）"
         )
+        set_icon(self.chk_use_patch, "bolt")
         self.chk_use_patch.setVisible(bool(self._release.patch_url))
         self.chk_use_patch.setChecked(bool(self._release.patch_url))
         self.chk_use_patch.toggled.connect(self._sync_mode_ui)
@@ -148,12 +150,13 @@ class UpdateDialog(QDialog):
         self.btn_open_web.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(self._release.html_url))
         )
-        self.btn_local_pkg = QPushButton("📂 本地安装包/补丁")
+        self.btn_local_pkg = QPushButton("本地安装包/补丁")
+        set_icon(self.btn_local_pkg, "folder")
         self.btn_local_pkg.setToolTip("支持选择群里收到的增量补丁 (.zip) 或全量安装包 (.exe)")
         self.btn_local_pkg.clicked.connect(self._upgrade_from_local_installer)
         self.btn_later = QPushButton("稍后提醒")
         self.btn_later.clicked.connect(self._on_cancel_or_close)
-        self.btn_update = QPushButton("⚡ 增量极速更新" if self._release.patch_url else "立即下载并更新")
+        self.btn_update = QPushButton("增量极速更新" if self._release.patch_url else "立即下载并更新")
         self.btn_update.setProperty("accent", "primary")
         self.btn_update.setEnabled(bool(self._release.patch_url or self._release.installer_url))
         self.btn_update.clicked.connect(self._start_download)
@@ -166,6 +169,7 @@ class UpdateDialog(QDialog):
         btn_row.addWidget(self.btn_update)
         layout.addLayout(btn_row)
         self._sync_mode_ui()
+        refresh_icons(self)
 
     def _use_patch_mode(self) -> bool:
         return bool(
@@ -180,7 +184,8 @@ class UpdateDialog(QDialog):
             and bool(self._release.installer_url and self._release.installer_name.lower().endswith(".exe"))
         )
         if not self._downloading:
-            self.btn_update.setText("⚡ 增量极速更新" if use_patch else "立即下载并更新")
+            self.btn_update.setText("增量极速更新" if use_patch else "立即下载并更新")
+            set_icon(self.btn_update, "bolt" if use_patch else "download")
 
     def _skip_this_version(self) -> None:
         if self._on_skip_version:

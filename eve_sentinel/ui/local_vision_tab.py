@@ -36,6 +36,7 @@ from ..core.window_capture import (
 )
 from ..models import LocalWatchZone, RectRegion
 from .region_selector import RegionSelectorOverlay, WindowRegionPickerDialog
+from .icons import set_item_icon
 from .styles import set_tone
 
 
@@ -429,13 +430,21 @@ class LocalVisionTab(QWidget):
             return self._zones[idx]
         return None
 
+    @staticmethod
+    def _show_zone_state(item: QListWidgetItem, zone: LocalWatchZone) -> None:
+        if zone.enabled:
+            set_item_icon(item, "check-circle", "success")
+        else:
+            set_item_icon(item, "ring", "muted")
+        item.setToolTip("已启用" if zone.enabled else "未启用")
+
     def _refresh_zone_list(self, select_idx: int = 0) -> None:
         self.zone_list.blockSignals(True)
         self.zone_list.clear()
         for z in self._zones:
-            prefix = "● " if z.enabled else "○ "
             tag = "[窗口] " if z.capture_mode == "window" else "[桌面] "
-            item = QListWidgetItem(f"{prefix}{tag}{z.name}")
+            item = QListWidgetItem(f"{tag}{z.name}")
+            self._show_zone_state(item, z)
             self.zone_list.addItem(item)
         self.zone_list.blockSignals(False)
 
@@ -557,9 +566,9 @@ class LocalVisionTab(QWidget):
 
         idx = self.zone_list.currentRow()
         if 0 <= idx < self.zone_list.count():
-            prefix = "● " if z.enabled else "○ "
             tag = "[窗口] " if z.capture_mode == "window" else "[桌面] "
-            self.zone_list.item(idx).setText(f"{prefix}{tag}{z.name}")
+            self.zone_list.item(idx).setText(f"{tag}{z.name}")
+            self._show_zone_state(self.zone_list.item(idx), z)
         self.zones_changed.emit(self.get_zones())
 
     def _add_zone(self) -> None:

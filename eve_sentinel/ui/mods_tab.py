@@ -35,6 +35,7 @@ from ..models import RectRegion
 from ..mods.manager import ModRecord
 from ..mods.sdk import SettingField
 from .region_selector import RegionSelectorOverlay
+from .icons import set_item_icon
 from .styles import set_tone
 
 
@@ -224,13 +225,14 @@ class ModsTab(QWidget):
         for i, rec in enumerate(mods):
             mf = rec.manifest
             if rec.last_error and not rec.loaded:
-                badge = "⚠ 错误"
+                badge, icon, tone = "错误", "alert", "danger"
             elif rec.loaded:
-                badge = "● 运行中"
+                badge, icon, tone = "运行中", "check-circle", "success"
             else:
-                badge = "○ 未启用"
+                badge, icon, tone = "未启用", "ring", "muted"
             kind = "单文件" if mf.is_single_file else "插件包"
             item = QListWidgetItem(f"{badge}  {mf.name}  v{mf.version}  [{kind}]")
+            set_item_icon(item, icon, tone)
             item.setData(Qt.ItemDataRole.UserRole, mf.id)
             self.mod_list.addItem(item)
             if mf.id == prev_id:
