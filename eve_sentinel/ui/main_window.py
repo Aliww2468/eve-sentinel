@@ -18,11 +18,13 @@ from PySide6.QtGui import (
     QDesktopServices,
     QFont,
     QIcon,
+    QKeySequence,
     QPainter,
     QPalette,
     QPen,
     QPixmap,
     QRadialGradient,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -237,6 +239,14 @@ class MainWindow(QMainWindow):
         self._last_pause_remind_ts: float = 0.0
         self._paused_timer = QTimer(self)
         self._paused_timer.timeout.connect(self._on_paused_tick)
+        self._compact_mode = False
+        self._compact_hovered = False
+        self._compact_always_on_top = bool(self._controller.config.compact_always_on_top)
+        self._normal_geometry: Optional[QRect] = None
+        self._normal_tab_index = 0
+        self._normal_splitter_sizes: list[int] = [520, 170]
+        self._switching_window_flags = False
+        self._last_compact_alert: Optional[AlertEvent] = None
 
         self._base_window_title = f"EVE-Sentinel v{__version__} · 欧服宁静双通道预警终端"
         self.setWindowTitle(self._base_window_title)
@@ -255,6 +265,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_tray()
         self._connect_signals()
+        self._shortcut_compact = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+        self._shortcut_compact.activated.connect(self.toggle_compact_mode)
         self._scan_channels_to_list()
 
         # Apply startup preferences from config
@@ -289,13 +301,15 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(12, 10, 12, 10)
-        main_layout.setSpacing(10)
+        self._main_layout = QVBoxLayout(central)
+        self._main_layout.setContentsMargins(12, 10, 12, 10)
+        self._main_layout.setSpacing(10)
 
-        # Top control bar
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(10)
+        # Top control bar (hidden in compact tactical mode)
+        self.top_bar_widget = QWidget()
+        top_bar = QHBoxLayout(self.top_bar_widget)
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.setSpacing(8)
 
         self.lbl_run_badge = IconLabel("dot", "监控运行中")
         self.lbl_run_badge.setProperty("badge", "run")
@@ -341,7 +355,16 @@ class MainWindow(QMainWindow):
         self.btn_more.setMenu(self._build_more_menu())
         top_bar.addWidget(self.btn_more)
 
-        main_layout.addLayout(top_bar)
+        self.btn_compact = QPushButton()
+        self.btn_compact.setStyleSheet("padding: 4px 8px;")
+        self.btn_compact.setAccessibleName("精简小窗")
+        self.btn_compact.setToolTip("切换到精简战术小窗 (Ctrl+Shift+M)")
+        set_icon(self.btn_compact, "compact")
+        self.btn_compact.clicked.connect(lambda: self.set_compact_mode(True))
+        top_bar.addWidget(self.btn_compact)
+
+        self._main_layout.addWidget(self.top_bar_widget)
+        self._main_layout.addWidget(self._build_compact_bar())
 
         # Prominent warning banner shown whenever monitoring is paused
         self.paused_banner = QFrame()
@@ -360,7 +383,7 @@ class MainWindow(QMainWindow):
         pb_row.addWidget(self.lbl_paused_banner, 1)
         pb_row.addWidget(self.btn_resume_banner)
         self.paused_banner.setVisible(False)
-        main_layout.addWidget(self.paused_banner)
+        self._main_layout.addWidget(self.paused_banner)
 
         # Tabs
         self.tabs = QTabWidget()
@@ -404,7 +427,8 @@ class MainWindow(QMainWindow):
         tab_bar.customContextMenuRequested.connect(self._on_tab_bar_context_menu)
         self._apply_saved_tab_order()
 
-        main_layout.addWidget(self.tabs, 1)
+        self._main_layout.addWidget(self.tabs, 1)
+        self._main_layout.addWidget(self._build_compact_alert_strip())
 
         self.statusBar().showMessage("EVE-Sentinel 已就绪")
         self.btn_status_update = QPushButton(f"v{__version__} · 检查更新")
@@ -413,6 +437,63 @@ class MainWindow(QMainWindow):
         self.btn_status_update.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_status_update.clicked.connect(lambda: self._start_update_check(manual=True))
         self.statusBar().addPermanentWidget(self.btn_status_update)
+
+    def _build_compact_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("compactTopBar")
+        bar.setFixedHeight(30)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(4, 2, 4, 2)
+        row.setSpacing(6)
+
+        self.lbl_compact_status = IconLabel("dot", "监控中")
+        self.lbl_compact_status.setStyleSheet("font-size: 12px; font-weight: 600;")
+        row.addWidget(self.lbl_compact_status, 1)
+
+        def _mini_btn(icon: str, tip: str, name: str, checkable: bool = False) -> QPushButton:
+            b = QPushButton()
+            b.setFixedSize(28, 24)
+            b.setCheckable(checkable)
+            b.setToolTip(tip)
+            b.setAccessibleName(name)
+            b.setStyleSheet("padding: 0;")
+            set_icon(b, icon)
+            return b
+
+        self.btn_compact_self = _mini_btn("crosshair", "回到我的位置", "回到我的位置")
+        self.btn_compact_self.clicked.connect(self._on_map_focus_self)
+        self.btn_compact_run = _mini_btn("pause", "暂停/恢复监控", "暂停监控")
+        self.btn_compact_run.clicked.connect(self._toggle_running)
+        self.btn_compact_mute = _mini_btn("speaker", "静音/恢复声音", "静音声音", checkable=True)
+        self.btn_compact_mute.clicked.connect(lambda checked: self.btn_mute.setChecked(checked))
+        self.btn_compact_pin = _mini_btn("pin", "切换窗口置顶", "窗口置顶", checkable=True)
+        self.btn_compact_pin.setChecked(self._compact_always_on_top)
+        self.btn_compact_pin.clicked.connect(self._toggle_compact_pin)
+        self.btn_compact_expand = _mini_btn("expand", "还原完整窗口 (Ctrl+Shift+M)", "还原完整窗口")
+        self.btn_compact_expand.clicked.connect(lambda: self.set_compact_mode(False))
+
+        for btn in (
+            self.btn_compact_self,
+            self.btn_compact_run,
+            self.btn_compact_mute,
+            self.btn_compact_pin,
+            self.btn_compact_expand,
+        ):
+            row.addWidget(btn)
+        bar.setVisible(False)
+        self.compact_bar = bar
+        return bar
+
+    def _build_compact_alert_strip(self) -> QPushButton:
+        strip = QPushButton("监控中 · 周边安全")
+        strip.setObjectName("compactAlertStrip")
+        strip.setFixedHeight(26)
+        strip.setCursor(Qt.CursorShape.PointingHandCursor)
+        strip.setToolTip("单击确认并熄灭预警边框；暂停时点击立即恢复监控")
+        strip.clicked.connect(self._on_compact_alert_strip_clicked)
+        strip.setVisible(False)
+        self.compact_alert_strip = strip
+        return strip
 
     def _add_main_tab(self, page: QWidget, icon: str, label: str, full_name: str) -> None:
         """Append a tab with a short label; the full name goes to its tooltip."""
@@ -464,23 +545,27 @@ class MainWindow(QMainWindow):
 
     def _build_dashboard_tab(self) -> QWidget:
         page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
+        self._dash_layout = QVBoxLayout(page)
+        self._dash_layout.setContentsMargins(8, 8, 8, 8)
+        self._dash_layout.setSpacing(6)
 
         # Tactical starmap: all live info (position, threats, Local vision, push) is overlaid here
         self.starmap_view = TacticalStarmapWidget(self._controller.starmap)
         self.starmap_view.system_selected.connect(self._on_map_system_selected)
         self.starmap_view.region_changed.connect(self._on_map_region_changed)
 
-        layout.addLayout(self._build_map_toolbar())
+        self.map_toolbar_widget = QWidget()
+        tb_lay = self._build_map_toolbar()
+        tb_lay.setContentsMargins(0, 0, 0, 0)
+        self.map_toolbar_widget.setLayout(tb_lay)
+        self._dash_layout.addWidget(self.map_toolbar_widget)
         self._apply_map_mode_ui(self.starmap_view.mode)
         if self.starmap_view.active_region_id is not None:
             self._on_map_region_changed(self.starmap_view.active_region_id)
 
         # Collapsible alert timeline under the map
-        feed_box = QGroupBox("预警时间线（最新置顶 · 单击行在星图定位 · 双击看详情）")
-        feed_layout = QVBoxLayout(feed_box)
+        self.feed_box = QGroupBox("预警时间线（最新置顶 · 单击行在星图定位 · 双击看详情）")
+        feed_layout = QVBoxLayout(self.feed_box)
         feed_layout.setContentsMargins(6, 4, 6, 6)
 
         feed_tools = QHBoxLayout()
@@ -516,12 +601,12 @@ class MainWindow(QMainWindow):
 
         self.dash_splitter = QSplitter(Qt.Orientation.Vertical)
         self.dash_splitter.addWidget(self.starmap_view)
-        self.dash_splitter.addWidget(feed_box)
+        self.dash_splitter.addWidget(self.feed_box)
         self.dash_splitter.setStretchFactor(0, 4)
         self.dash_splitter.setStretchFactor(1, 1)
         self.dash_splitter.setCollapsible(0, False)
         self.dash_splitter.setSizes([520, 170])
-        layout.addWidget(self.dash_splitter, 1)
+        self._dash_layout.addWidget(self.dash_splitter, 1)
         return page
 
     def _build_map_toolbar(self) -> QHBoxLayout:
@@ -1080,6 +1165,10 @@ class MainWindow(QMainWindow):
         menu = QMenu()
         act_show = QAction("显示主界面", self)
         act_show.triggered.connect(self._restore_from_tray)
+        self.act_tray_compact = QAction("精简战术小窗", self)
+        self.act_tray_compact.setCheckable(True)
+        set_action_icon(self.act_tray_compact, "compact")
+        self.act_tray_compact.triggered.connect(self.set_compact_mode)
         self.act_tray_toggle_run = QAction("暂停监控", self)
         set_action_icon(self.act_tray_toggle_run, "pause")
         self.act_tray_toggle_run.triggered.connect(self._toggle_running)
@@ -1091,6 +1180,7 @@ class MainWindow(QMainWindow):
         act_quit = QAction("彻底退出 EVE-Sentinel", self)
         act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_show)
+        menu.addAction(self.act_tray_compact)
         menu.addAction(self.act_tray_toggle_run)
         menu.addAction(self.act_tray_guard)
         menu.addAction(act_mute)
@@ -1111,6 +1201,7 @@ class MainWindow(QMainWindow):
         self._controller.guard_mode_changed.connect(self._on_guard_mode_changed)
         self._controller.mods_changed.connect(self._sync_mod_tabs)
         self._controller.mod_hud_changed.connect(self._refresh_mod_hud)
+        self.starmap_view.alert_border_changed.connect(self._on_alert_border_changed)
 
     def _scan_channels_to_list(self, use_config_selection: bool = False) -> None:
         selected = set(c.lower() for c in self._get_checked_channels())
@@ -1358,6 +1449,7 @@ class MainWindow(QMainWindow):
         self.starmap_view.set_focus_zoom(cfg.default_map_zoom)
         self.starmap_view.set_default_region_id(cfg.default_region_id)
         self.starmap_view.set_hud_defaults(cfg.show_hud_status, cfg.show_hud_threats)
+        self.starmap_view.set_compact_border_min_severity(cfg.compact_border_min_severity)
         if apply_view_defaults:
             self._switch_map_mode(cfg.default_map_mode)
             self.spin_map_range.setValue(cfg.default_map_jump_range)
@@ -1405,6 +1497,9 @@ class MainWindow(QMainWindow):
         )
         self._apply_run_badge_style(self._controller.is_running)
         self._refresh_icons()
+        if hasattr(self, "compact_bar"):
+            self._sync_compact_controls()
+            self._sync_compact_alert_strip()
 
         row_h = max(28, int(font_size * 2.45))
         self.alert_table.verticalHeader().setDefaultSectionSize(row_h)
@@ -2039,7 +2134,7 @@ class MainWindow(QMainWindow):
         self._apply_run_badge_style(running)
         self.btn_toggle_run.setText("暂停监控" if running else "启动监控")
         set_icon(self.btn_toggle_run, "pause" if running else "play")
-        self.paused_banner.setVisible(not running)
+        self.paused_banner.setVisible((not running) and (not self._compact_mode))
         self.setWindowTitle(
             self._base_window_title if running else f"【监控已暂停】{self._base_window_title}"
         )
@@ -2065,6 +2160,9 @@ class MainWindow(QMainWindow):
             if not self._paused_timer.isActive():
                 self._paused_timer.start(1000)
         self.starmap_view.set_running(running)
+        self._sync_compact_controls()
+        self._sync_compact_alert_strip()
+        self._sync_compact_opacity()
 
     def _on_mute_toggled(self, muted: bool) -> None:
         self._controller.set_muted(muted)
@@ -2074,6 +2172,8 @@ class MainWindow(QMainWindow):
         )
         set_icon(self.btn_mute, "speaker-off" if muted else "speaker")
         self.starmap_view.set_muted(muted)
+        self._sync_compact_controls()
+        self._sync_compact_alert_strip()
 
     def _on_guard_toggled(self, enabled: bool) -> None:
         self._controller.set_guard_mode(enabled)
@@ -2096,6 +2196,7 @@ class MainWindow(QMainWindow):
     def _on_locations_updated(self, locations: list[CharacterLocation]) -> None:
         self._refresh_focus_char_combo(locations)
         self.starmap_view.set_locations(locations)
+        self._sync_compact_controls()
 
     def _refresh_focus_char_combo(self, locations: list[CharacterLocation]) -> None:
         current_char = str(self.combo_focus_char.currentData() or "")
@@ -2153,6 +2254,14 @@ class MainWindow(QMainWindow):
 
     def _on_alert_received(self, event: AlertEvent) -> None:
         self.starmap_view.add_alert(event)
+        if not event.is_backfill:
+            if event.is_clear:
+                if not self.starmap_view.has_active_alert_border():
+                    self._last_compact_alert = None
+            elif event.severity.rank >= AlertSeverity.HIGH.rank:
+                self._last_compact_alert = event
+            self._sync_compact_alert_strip()
+            self._sync_compact_opacity()
         self.alert_table.insertRow(0)
         src_map = {
             AlertSource.INTEL_LOG: "联盟日志",
@@ -2330,6 +2439,263 @@ class MainWindow(QMainWindow):
     def _restore_from_tray(self) -> None:
         self.bring_to_front()
 
+    # ------------------------------------------------------------------ compact tactical mode
+    @property
+    def compact_mode(self) -> bool:
+        return self._compact_mode
+
+    def toggle_compact_mode(self) -> None:
+        self.set_compact_mode(not self._compact_mode)
+
+    def _resolve_compact_geometry(self) -> QRect:
+        saved = self._controller.config.compact_geometry
+        default_w, default_h = 420, 340
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+        if isinstance(saved, list) and len(saved) == 4:
+            x, y, w, h = (int(v) for v in saved)
+            w = max(320, min(w, avail.width()))
+            h = max(240, min(h, avail.height()))
+            # Clamp inside visible screens so multi-monitor unplugs never lose the mini window
+            screens = QApplication.screens() or ([screen] if screen is not None else [])
+            in_any = any(
+                s.availableGeometry().intersects(QRect(x, y, w, h)) for s in screens if s is not None
+            )
+            if in_any:
+                return QRect(x, y, w, h)
+        # Default to top-right corner of current window or screen
+        base = self._normal_geometry if self._normal_geometry is not None else avail
+        x = max(avail.left() + 16, min(base.right() - default_w, avail.right() - default_w - 24))
+        y = max(avail.top() + 16, min(base.top() + 24, avail.bottom() - default_h - 24))
+        return QRect(x, y, default_w, default_h)
+
+    def _apply_window_on_top(self, on_top: bool) -> None:
+        cur = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if cur == on_top:
+            return
+        was_visible = self.isVisible()
+        geom = self.geometry()
+        self._switching_window_flags = True
+        try:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on_top)
+            if was_visible:
+                self.show()
+                self.setGeometry(geom)
+        finally:
+            self._switching_window_flags = False
+
+    def set_compact_mode(self, enabled: bool) -> None:
+        target = bool(enabled)
+        if target == self._compact_mode:
+            return
+        if target:
+            if self.isMaximized():
+                self.showNormal()
+            self._normal_geometry = self.geometry()
+            self._normal_tab_index = self.tabs.currentIndex()
+            self._normal_splitter_sizes = self.dash_splitter.sizes()
+            self._compact_mode = True
+            self.top_bar_widget.setVisible(False)
+            self.paused_banner.setVisible(False)
+            self.tabs.tabBar().setVisible(False)
+            self.map_toolbar_widget.setVisible(False)
+            self.feed_box.setVisible(False)
+            self.statusBar().setVisible(False)
+            self._main_layout.setContentsMargins(4, 4, 4, 4)
+            self._main_layout.setSpacing(4)
+            self._dash_layout.setContentsMargins(0, 0, 0, 0)
+            self._dash_layout.setSpacing(0)
+            self.tabs.setCurrentWidget(self.dashboard_tab)
+            self.compact_bar.setVisible(True)
+            self.compact_alert_strip.setVisible(True)
+            self.starmap_view.set_compact_mode(True)
+            self.setMinimumSize(320, 240)
+            self.setGeometry(self._resolve_compact_geometry())
+            self._apply_window_on_top(self._compact_always_on_top)
+            self.starmap_view.focus_self()
+            QTimer.singleShot(0, self.starmap_view.focus_self)
+        else:
+            if self.isVisible():
+                g = self.geometry()
+                self._save_config_fields(compact_geometry=[g.x(), g.y(), g.width(), g.height()])
+            self._compact_mode = False
+            self._compact_hovered = False
+            self._apply_window_on_top(False)
+            self.setWindowOpacity(1.0)
+            self.compact_bar.setVisible(False)
+            self.compact_alert_strip.setVisible(False)
+            self.starmap_view.set_compact_mode(False)
+            self.setMinimumSize(980, 660)
+            self._main_layout.setContentsMargins(12, 10, 12, 10)
+            self._main_layout.setSpacing(10)
+            self._dash_layout.setContentsMargins(8, 8, 8, 8)
+            self._dash_layout.setSpacing(6)
+            self.top_bar_widget.setVisible(True)
+            self.paused_banner.setVisible(not self._controller.is_running)
+            self.tabs.tabBar().setVisible(True)
+            self.map_toolbar_widget.setVisible(True)
+            self.feed_box.setVisible(True)
+            self.statusBar().setVisible(True)
+            if 0 <= self._normal_tab_index < self.tabs.count():
+                self.tabs.setCurrentIndex(self._normal_tab_index)
+            if len(self._normal_splitter_sizes) == 2:
+                self.dash_splitter.setSizes(self._normal_splitter_sizes)
+            if self._normal_geometry is not None:
+                self.setGeometry(self._normal_geometry)
+            self.starmap_view.focus_self()
+
+        if hasattr(self, "act_tray_compact"):
+            self.act_tray_compact.blockSignals(True)
+            self.act_tray_compact.setChecked(self._compact_mode)
+            self.act_tray_compact.blockSignals(False)
+        self._sync_compact_controls()
+        self._sync_compact_alert_strip()
+        self._sync_compact_opacity()
+        self._refresh_icons()
+
+    def _toggle_compact_pin(self, pinned: bool) -> None:
+        self._compact_always_on_top = bool(pinned)
+        if self._compact_mode:
+            self._apply_window_on_top(self._compact_always_on_top)
+        self._save_config_fields(compact_always_on_top=self._compact_always_on_top)
+        self._sync_compact_controls()
+
+    def _sync_compact_controls(self) -> None:
+        if not hasattr(self, "compact_bar"):
+            return
+        running = self._controller.is_running
+        muted = self.btn_mute.isChecked()
+        pal = get_theme_palette(self._active_theme)
+        sys_id = self.starmap_view.primary_system_id()
+        sys_obj = self._controller.starmap.get(sys_id) if sys_id is not None else None
+        sys_label = sys_obj.display_name(self.starmap_view.name_lang) if sys_obj else "待定位"
+        own_cnt = len(self.starmap_view._characters_at(sys_id)) if sys_id is not None else 0
+        if own_cnt > 1:
+            sys_label = f"{sys_label} ({own_cnt}人)"
+        if running:
+            self.lbl_compact_status.set_icon("dot")
+            self.lbl_compact_status.setText(f"{sys_label}")
+            self.lbl_compact_status.setStyleSheet(
+                f"font-size: 12px; font-weight: 700; color: {pal['success']};"
+            )
+            self.btn_compact_run.setProperty("accent", "")
+            set_icon(self.btn_compact_run, "pause")
+            self.btn_compact_run.setToolTip("暂停监控")
+        else:
+            self.lbl_compact_status.set_icon("pause")
+            self.lbl_compact_status.setText("已暂停")
+            self.lbl_compact_status.setStyleSheet(
+                f"font-size: 12px; font-weight: 700; color: {pal['danger']};"
+            )
+            self.btn_compact_run.setProperty("accent", "danger")
+            set_icon(self.btn_compact_run, "play")
+            self.btn_compact_run.setToolTip("恢复监控")
+        self.btn_compact_run.style().unpolish(self.btn_compact_run)
+        self.btn_compact_run.style().polish(self.btn_compact_run)
+        set_icon(self.btn_compact_run, "pause" if running else "play")
+
+        self.btn_compact_mute.blockSignals(True)
+        self.btn_compact_mute.setChecked(muted)
+        self.btn_compact_mute.blockSignals(False)
+        self.btn_compact_mute.setProperty("accent", "guard" if muted else "")
+        self.btn_compact_mute.style().unpolish(self.btn_compact_mute)
+        self.btn_compact_mute.style().polish(self.btn_compact_mute)
+        set_icon(self.btn_compact_mute, "speaker-off" if muted else "speaker")
+        self.btn_compact_mute.setToolTip("已静音，点击恢复声音" if muted else "静音声音")
+
+        self.btn_compact_pin.blockSignals(True)
+        self.btn_compact_pin.setChecked(self._compact_always_on_top)
+        self.btn_compact_pin.blockSignals(False)
+        self.btn_compact_pin.setProperty("accent", "primary" if self._compact_always_on_top else "")
+        self.btn_compact_pin.style().unpolish(self.btn_compact_pin)
+        self.btn_compact_pin.style().polish(self.btn_compact_pin)
+        set_icon(self.btn_compact_pin, "pin")
+        self.btn_compact_pin.setToolTip(
+            "窗口已置顶，点击取消置顶" if self._compact_always_on_top else "开启窗口置顶"
+        )
+
+    def _sync_compact_alert_strip(self) -> None:
+        if not hasattr(self, "compact_alert_strip"):
+            return
+        pal = get_theme_palette(self._active_theme)
+        if not self._controller.is_running:
+            self.compact_alert_strip.setText("监控已暂停 · 点击立即恢复")
+            self.compact_alert_strip.setStyleSheet(
+                f"text-align: left; padding: 2px 8px; font-size: 12px; font-weight: 700; "
+                f"color: {pal['danger']}; background: {pal['danger_bg']}; "
+                f"border: 1px solid {pal['danger']}; border-radius: 5px;"
+            )
+            self.compact_alert_strip.ensurePolished()
+            set_icon(self.compact_alert_strip, "alert")
+            return
+        if self.starmap_view.has_active_alert_border() and self._last_compact_alert is not None:
+            ev = self._last_compact_alert
+            sev = self.starmap_view._alert_border_severity or ev.severity
+            is_crit = sev == AlertSeverity.CRITICAL
+            fg = pal["danger"] if is_crit else pal["warning"]
+            bg = pal["danger_bg"] if is_crit else pal["card_bg"]
+            tag = "紧急" if is_crit else "近邻"
+            title = ev.title.strip() or ev.system_name or "检测到敌情"
+            if len(title) > 32:
+                title = title[:31] + "…"
+            self.compact_alert_strip.setText(f"[{tag}] {title}  (点击确认)")
+            self.compact_alert_strip.setStyleSheet(
+                f"text-align: left; padding: 2px 8px; font-size: 12px; font-weight: 700; "
+                f"color: {fg}; background: {bg}; border: 1px solid {fg}; border-radius: 5px;"
+            )
+            self.compact_alert_strip.ensurePolished()
+            set_icon(self.compact_alert_strip, "alert")
+            return
+        muted_tag = " · 已静音" if self.btn_mute.isChecked() else ""
+        self.compact_alert_strip.setText(f"监控中 · 周边安全{muted_tag}")
+        self.compact_alert_strip.setStyleSheet(
+            f"text-align: left; padding: 2px 8px; font-size: 12px; font-weight: 500; "
+            f"color: {pal['text_muted']}; background: {pal['card_bg']}; "
+            f"border: 1px solid {pal['border']}; border-radius: 5px;"
+        )
+        self.compact_alert_strip.ensurePolished()
+        set_icon(self.compact_alert_strip, "dot")
+
+    def _sync_compact_opacity(self) -> None:
+        if not self._compact_mode:
+            target = 1.0
+        elif (
+            self._compact_hovered
+            or self.starmap_view.has_active_alert_border()
+            or not self._controller.is_running
+        ):
+            target = 1.0
+        else:
+            target = max(0.4, min(1.0, float(self._controller.config.compact_unfocused_opacity)))
+        if abs(self.windowOpacity() - target) > 0.005:
+            self.setWindowOpacity(target)
+
+    def _on_alert_border_changed(self, _active: bool) -> None:
+        self._sync_compact_alert_strip()
+        self._sync_compact_opacity()
+
+    def _on_compact_alert_strip_clicked(self) -> None:
+        if not self._controller.is_running:
+            self._resume_monitoring()
+            return
+        if self.starmap_view.has_active_alert_border():
+            self.starmap_view.acknowledge_alert_border()
+            self._last_compact_alert = None
+            self._sync_compact_alert_strip()
+            self._sync_compact_opacity()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        if self._compact_mode and not self._compact_hovered:
+            self._compact_hovered = True
+            self._sync_compact_opacity()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        if self._compact_mode and self._compact_hovered:
+            self._compact_hovered = False
+            self._sync_compact_opacity()
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
             QSystemTrayIcon.ActivationReason.Trigger,
@@ -2351,6 +2717,12 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def closeEvent(self, event) -> None:
+        if self._switching_window_flags:
+            event.ignore()
+            return
+        if self._compact_mode and self.isVisible():
+            g = self.geometry()
+            self._save_config_fields(compact_geometry=[g.x(), g.y(), g.width(), g.height()])
         if self._really_quit or not self._controller.config.minimize_to_tray:
             self._really_quit = True
             self._perform_clean_shutdown()
