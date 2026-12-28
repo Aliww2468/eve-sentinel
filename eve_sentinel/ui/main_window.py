@@ -460,6 +460,8 @@ class MainWindow(QMainWindow):
             set_icon(b, icon)
             return b
 
+        self.btn_compact_self = _mini_btn("crosshair", "回到我的位置", "回到我的位置")
+        self.btn_compact_self.clicked.connect(self._on_map_focus_self)
         self.btn_compact_run = _mini_btn("pause", "暂停/恢复监控", "暂停监控")
         self.btn_compact_run.clicked.connect(self._toggle_running)
         self.btn_compact_mute = _mini_btn("speaker", "静音/恢复声音", "静音声音", checkable=True)
@@ -471,6 +473,7 @@ class MainWindow(QMainWindow):
         self.btn_compact_expand.clicked.connect(lambda: self.set_compact_mode(False))
 
         for btn in (
+            self.btn_compact_self,
             self.btn_compact_run,
             self.btn_compact_mute,
             self.btn_compact_pin,
@@ -2509,6 +2512,8 @@ class MainWindow(QMainWindow):
             self.setMinimumSize(320, 240)
             self.setGeometry(self._resolve_compact_geometry())
             self._apply_window_on_top(self._compact_always_on_top)
+            self.starmap_view.focus_self()
+            QTimer.singleShot(0, self.starmap_view.focus_self)
         else:
             if self.isVisible():
                 g = self.geometry()
@@ -2537,6 +2542,7 @@ class MainWindow(QMainWindow):
                 self.dash_splitter.setSizes(self._normal_splitter_sizes)
             if self._normal_geometry is not None:
                 self.setGeometry(self._normal_geometry)
+            self.starmap_view.focus_self()
 
         if hasattr(self, "act_tray_compact"):
             self.act_tray_compact.blockSignals(True)
@@ -2563,6 +2569,9 @@ class MainWindow(QMainWindow):
         sys_id = self.starmap_view.primary_system_id()
         sys_obj = self._controller.starmap.get(sys_id) if sys_id is not None else None
         sys_label = sys_obj.display_name(self.starmap_view.name_lang) if sys_obj else "待定位"
+        own_cnt = len(self.starmap_view._characters_at(sys_id)) if sys_id is not None else 0
+        if own_cnt > 1:
+            sys_label = f"{sys_label} ({own_cnt}人)"
         if running:
             self.lbl_compact_status.set_icon("dot")
             self.lbl_compact_status.setText(f"{sys_label}")

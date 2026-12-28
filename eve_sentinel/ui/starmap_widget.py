@@ -152,6 +152,7 @@ class TacticalStarmapWidget(QWidget):
         self._alert_border_severity: Optional[AlertSeverity] = None
         self._alert_border_mono = 0.0
         self._alert_border_acknowledged = False
+        self._offscreen_badge_rects: list[tuple[QRectF, int]] = []
 
         # View options
         self._mode = "smt" if self._starmap.list_layout_regions() else "local"
@@ -278,6 +279,8 @@ class TacticalStarmapWidget(QWidget):
             self._hud_threats_toggle_rect = QRectF()
         else:
             self.setMinimumSize(560, 360)
+        self._static_smt_cache = None
+        self._local_labels.clear()
         self._sync_anim_timer()
         self.update()
 
@@ -649,9 +652,15 @@ class TacticalStarmapWidget(QWidget):
         own = self.own_system_ids()
         if own:
             self._selected_id = own[0]
-            self._center_on_system(
-                own[0], zoom=self.focus_zoom if self._mode == "smt" else 1.0
-            )
+            if self._mode == "smt":
+                if self._compact_mode:
+                    span = max(200, min(self.width(), self.height()))
+                    zoom = max(self.focus_zoom * 1.8, min(5.0, 1080.0 / span))
+                else:
+                    zoom = self.focus_zoom
+            else:
+                zoom = 1.0
+            self._center_on_system(own[0], zoom=zoom)
         else:
             self.reset_view(relayout=False)
 
@@ -906,6 +915,10 @@ class TacticalStarmapWidget(QWidget):
         # Keep cards cleanly separated at both full-region (1.0x) and focused (1.85x) zoom
         ux = sx / 1050.0
         uy = sy / 1050.0
+        if self._compact_mode:
+            w = max(50.0, min(56.0, 40.0 * ux))
+            h = max(17.0, min(19.0, 17.0 * uy))
+            return w, h
         w = max(46.0, min(96.0, 48.0 * ux))
         h = max(16.0, min(28.0, 24.0 * uy))
         return w, h
@@ -975,6 +988,14 @@ class TacticalStarmapWidget(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._compact_mode and self._offscreen_badge_rects:
+                pos = event.position()
+                for rect, sid in self._offscreen_badge_rects:
+                    if rect.contains(pos):
+                        s = self._starmap.get(sid)
+                        if s is not None:
+                            self.focus_system(s.name)
+                        return
             hud_hit = self._hud_toggle_hit(event.position())
             if hud_hit == "status":
                 self._hud_status_expanded = not self._hud_status_expanded
@@ -1231,6 +1252,8 @@ class TacticalStarmapWidget(QWidget):
         if not self._compact_mode:
             self._paint_hud_selected(p, label_time)
             self._paint_legend(p)
+        else:
+            self._paint_compact_offscreen_threats(p, label_time)
         self._paint_critical_flash(p, now, pulse)
         if not self._running:
             self._paint_paused_watermark(p)
@@ -1589,7 +1612,7 @@ class TacticalStarmapWidget(QWidget):
             p.setPen(text_c)
             p.drawText(inner, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
 
-            if is_own:
+            if is_own and not self._compact_mode:
                 names = self._characters_at(sid)
                 if names:
                     p.setFont(sub_font)
@@ -1724,7 +1747,7 @@ class TacticalStarmapWidget(QWidget):
             p.drawText(inner, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
 
             # Compact character badge tucked below own card without covering neighbor cards
-            if is_own:
+            if is_own and not self._compact_mode:
                 names = self._characters_at(sid)
                 if names:
                     p.setFont(sub_font)
@@ -1762,11 +1785,13 @@ class TacticalStarmapWidget(QWidget):
     def _paint_nodes(
         self, p: QPainter, now: float, pulse: float, dirty: Optional[QRegion] = None
     ) -> None:
-        radius = self.NODE_RADIUS * max(0.8, min(1.6, math.sqrt(self._zoom)))
+        base_r = self.NODE_RADIUS * (0.78 if self._compact_mode else 1.0)
+        radius = base_r * max(0.8, min(1.6, math.sqrt(self._zoom)))
         own_ids = set(self.own_system_ids())
         show_all_labels = len(self._visible_ids) <= 90 or self._zoom >= 1.6
-        base_font = self._ui_font(delta=-1.5, bold=False)
-        bold_font = self._ui_font(delta=-1.5, bold=True)
+        font_delta = -2.5 if self._compact_mode else -1.5
+        base_font = self._ui_font(delta=font_delta, bold=False)
+        bold_font = self._ui_font(delta=font_delta, bold=True)
         t = self._theme_palette()
         is_light = bool(t["is_light"])
         self_accent = str(t["accent"]) if is_light else SELF_COLOR
@@ -1876,12 +1901,15 @@ class TacticalStarmapWidget(QWidget):
     ) -> Optional[QRectF]:
         p.setFont(font)
         dist = self._distances.get(s.system_id)
-        sec_txt = f"{display_security(s.security):.1f}"
-        label = self._sys_name(s) + (f"  {dist}j" if (dist is not None and dist > 0) else "")
+        sec_txt = "" if self._compact_mode else f"{display_security(s.security):.1f}"
+        label = self._sys_name(s) + (
+            f" {dist}j" if (dist is not None and dist > 0 and self._compact_mode)
+            else (f"  {dist}j" if (dist is not None and dist > 0) else "")
+        )
         fm = QFontMetrics(font)
-        names = self._characters_at(s.system_id) if is_own else []
+        names = [] if self._compact_mode else (self._characters_at(s.system_id) if is_own else [])
         tag = ("◆ " + "、".join(names[:3]) + (" 等" if len(names) > 3 else "")) if names else ""
-        line1_w = fm.horizontalAdvance(label) + 5 + fm.horizontalAdvance(sec_txt)
+        line1_w = fm.horizontalAdvance(label) + ((5 + fm.horizontalAdvance(sec_txt)) if sec_txt else 0)
         total_w = max(line1_w, fm.horizontalAdvance(tag) if tag else 0)
         total_h = fm.height() * (2 if tag else 1)
 
@@ -1913,8 +1941,9 @@ class TacticalStarmapWidget(QWidget):
             p.drawText(QPointF(tx + dx, ty + dy), label)
         p.setPen(QColor(self_accent) if is_own else QColor(str(t["map_card_text"])))
         p.drawText(QPointF(tx, ty), label)
-        p.setPen(security_color(s.security))
-        p.drawText(QPointF(tx + fm.horizontalAdvance(label) + 5, ty), sec_txt)
+        if sec_txt:
+            p.setPen(security_color(s.security))
+            p.drawText(QPointF(tx + fm.horizontalAdvance(label) + 5, ty), sec_txt)
         if tag:
             p.setPen(QColor(self_accent))
             p.drawText(QPointF(tx, ty + fm.height()), tag)
@@ -2329,6 +2358,87 @@ class TacticalStarmapWidget(QWidget):
             hint = f"周边星门图 · 视野 {self.jump_range} 跳 · 滚轮缩放 · 拖动平移 · 双击居中 · 右键菜单"
         p.setPen(lbl_col)
         p.drawText(QPointF(width - 14 - fm.horizontalAdvance(hint), y), hint)
+        p.setFont(self.font())
+
+    def _paint_compact_offscreen_threats(self, p: QPainter, _now: float) -> None:
+        """Draw directional edge pills for active threats outside the compact viewport."""
+        self._offscreen_badge_rects = []
+        w, h = float(self.width()), float(self.height())
+        if w < 160 or h < 120:
+            return
+        threats = [t for t in self.active_threats() if t.severity.rank >= AlertSeverity.MEDIUM.rank]
+        if not threats:
+            return
+        view_inner = QRectF(8.0, 8.0, w - 16.0, h - 16.0)
+        cx, cy = w / 2.0, h / 2.0
+        font = self._ui_font(delta=-2.5, bold=True)
+        fm = QFontMetrics(font)
+        p.setFont(font)
+        t_pal = self._theme_palette()
+        is_light = bool(t_pal["is_light"])
+        arrows = ("→", "↘", "↓", "↙", "←", "↖", "↑", "↗")
+        placed: list[QRectF] = []
+        external_idx = 0
+
+        for m in threats[:6]:
+            if len(placed) >= 4:
+                break
+            sp = self._screen_pos(m.system_id)
+            if sp is not None and view_inner.contains(sp):
+                continue
+            s = self._starmap.get(m.system_id)
+            name = self._sys_name(s) if s is not None else m.system_name
+            j_txt = f" {m.jumps}j" if m.jumps is not None else ""
+            if sp is not None:
+                dx, dy = sp.x() - cx, sp.y() - cy
+                ang = math.atan2(dy, dx)
+                arrow = arrows[int(round(ang / (math.pi / 4.0))) % 8]
+                txt = f"{arrow} {name}{j_txt}"
+                bw = min(w * 0.48, fm.horizontalAdvance(txt) + 14.0)
+                bh = fm.height() + 6.0
+                pad_x = bw / 2.0 + 10.0
+                pad_y = bh / 2.0 + 10.0
+                lim_x = max(1.0, w / 2.0 - pad_x)
+                lim_y = max(1.0, h / 2.0 - pad_y)
+                scale = min(
+                    lim_x / abs(dx) if abs(dx) > 1e-3 else 1e9,
+                    lim_y / abs(dy) if abs(dy) > 1e-3 else 1e9,
+                )
+                px = max(pad_x, min(w - pad_x, cx + dx * scale))
+                py = max(pad_y, min(h - pad_y, cy + dy * scale))
+                box = QRectF(px - bw / 2.0, py - bh / 2.0, bw, bh)
+            else:
+                txt = f"◎ {name}{j_txt}"
+                bw = min(w * 0.48, fm.horizontalAdvance(txt) + 14.0)
+                bh = fm.height() + 6.0
+                box = QRectF(w - bw - 10.0, 10.0 + external_idx * (bh + 4.0), bw, bh)
+                external_idx += 1
+
+            # Nudge vertically if overlapping an already placed edge badge
+            for _ in range(4):
+                if not any(box.intersects(r) for r in placed):
+                    break
+                step = bh + 4.0
+                if box.bottom() + step <= h - 10.0:
+                    box.translate(0.0, step)
+                elif box.top() - step >= 10.0:
+                    box.translate(0.0, -step)
+            placed.append(box)
+            self._offscreen_badge_rects.append((box, m.system_id))
+
+            col = QColor(SEVERITY_COLORS[m.severity])
+            bg = (
+                QColor(255, 255, 255, 238)
+                if is_light
+                else QColor(col.red() // 4 + 14, col.green() // 4 + 10, col.blue() // 4 + 12, 238)
+            )
+            fg = QColor("#0f172a") if is_light else QColor("#ffffff")
+            p.setPen(QPen(col, 1.6))
+            p.setBrush(bg)
+            p.drawRoundedRect(box, bh / 2.0, bh / 2.0)
+            p.setPen(fg)
+            elided = fm.elidedText(txt, Qt.TextElideMode.ElideRight, int(bw - 10.0))
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, elided)
         p.setFont(self.font())
 
     def _paint_critical_flash(self, p: QPainter, now: float, pulse: float) -> None:

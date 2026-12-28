@@ -73,6 +73,7 @@ def test_enter_and_restore_compact_mode_without_saving_drafts(win: MainWindow) -
     QApplication.processEvents()
     assert win.compact_mode is True
     assert win.starmap_view.compact_mode is True
+    assert win.starmap_view.mode == "smt"
     assert not win.top_bar_widget.isVisible()
     assert not win.map_toolbar_widget.isVisible()
     assert not win.feed_box.isVisible()
@@ -190,3 +191,29 @@ def test_compact_hover_opacity_and_pin_toggle(win: MainWindow) -> None:
     QApplication.processEvents()
     assert not bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
     assert load_config(path=win._controller._config_path).compact_always_on_top is False
+
+
+def test_compact_offscreen_threat_edge_badge(win: MainWindow) -> None:
+    from eve_sentinel.models import CharacterLocation
+
+    win.starmap_view.set_locations(
+        [CharacterLocation(character_id="1", character_name="PilotA", system_name="TDP-T3", updated_at=datetime.now())]
+    )
+    win.set_compact_mode(True)
+    QApplication.processEvents()
+    assert win.starmap_view._zoom > win.starmap_view.focus_zoom
+
+    # Report a threat in another region (guaranteed off-screen) -> directional/external edge badge
+    far_ev = AlertEvent(
+        timestamp=datetime.now(),
+        severity=AlertSeverity.HIGH,
+        source=AlertSource.INTEL_LOG,
+        title="Jita · 5人",
+        message="far threat",
+        system_name="Jita",
+        jumps=12,
+    )
+    win._on_alert_received(far_ev)
+    win.starmap_view.repaint()
+    QApplication.processEvents()
+    assert len(win.starmap_view._offscreen_badge_rects) >= 1
