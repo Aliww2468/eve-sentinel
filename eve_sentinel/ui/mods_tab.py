@@ -35,6 +35,8 @@ from ..models import RectRegion
 from ..mods.manager import ModRecord
 from ..mods.sdk import SettingField
 from .region_selector import RegionSelectorOverlay
+from .icons import set_item_icon
+from .styles import set_tone
 
 
 class ModsTab(QWidget):
@@ -83,7 +85,7 @@ class ModsTab(QWidget):
         top.addStretch()
 
         self.lbl_dir_hint = QLabel(f"扩展目录：{self._controller.mod_manager.mods_dir}")
-        self.lbl_dir_hint.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_dir_hint, "muted")
         top.addWidget(self.lbl_dir_hint)
         root.addLayout(top)
 
@@ -120,12 +122,12 @@ class ModsTab(QWidget):
         il.addLayout(hdr)
 
         self.lbl_mod_meta = QLabel("")
-        self.lbl_mod_meta.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_mod_meta, "muted")
         self.lbl_mod_meta.setWordWrap(True)
         il.addWidget(self.lbl_mod_meta)
 
         self.lbl_mod_error = QLabel("")
-        self.lbl_mod_error.setStyleSheet("color: #f87171;")
+        set_tone(self.lbl_mod_error, "danger")
         self.lbl_mod_error.setWordWrap(True)
         self.lbl_mod_error.setVisible(False)
         il.addWidget(self.lbl_mod_error)
@@ -223,13 +225,14 @@ class ModsTab(QWidget):
         for i, rec in enumerate(mods):
             mf = rec.manifest
             if rec.last_error and not rec.loaded:
-                badge = "⚠ 错误"
+                badge, icon, tone = "错误", "alert", "danger"
             elif rec.loaded:
-                badge = "● 运行中"
+                badge, icon, tone = "运行中", "check-circle", "success"
             else:
-                badge = "○ 未启用"
+                badge, icon, tone = "未启用", "ring", "muted"
             kind = "单文件" if mf.is_single_file else "插件包"
             item = QListWidgetItem(f"{badge}  {mf.name}  v{mf.version}  [{kind}]")
+            set_item_icon(item, icon, tone)
             item.setData(Qt.ItemDataRole.UserRole, mf.id)
             self.mod_list.addItem(item)
             if mf.id == prev_id:
@@ -333,7 +336,7 @@ class ModsTab(QWidget):
                 if not rec.loaded
                 else "此 Mod 无额外配置项，启用后即可直接运行。"
             )
-            hint.setStyleSheet("color: #94a3b8;")
+            set_tone(hint, "muted")
             form.addRow(hint)
             self.settings_scroll.setWidget(container)
             self.btn_save_mod_cfg.setVisible(False)

@@ -48,6 +48,7 @@ from ..core.window_capture import (
 from ..models import LocalWatchZone, RectRegion
 from ..notifiers.providers import NotifyResult
 from .local_vision_tab import _bgr_to_full_pixmap, _format_rect
+from .icons import refresh_icons, set_icon
 from .onboarding_tour import paint_spotlight_backdrop
 from .region_selector import RegionSelectorOverlay, WindowRegionPickerDialog
 from .styles import _ensure_ui_icons
@@ -113,6 +114,9 @@ QFrame#OnboardingCard QListWidget {
     border-radius: 8px;
     padding: 5px 9px;
     color: #f8fafc;
+}
+QFrame#OnboardingCard QLineEdit {
+    placeholder-text-color: #94a3b8;
 }
 QFrame#OnboardingCard QLineEdit:focus,
 QFrame#OnboardingCard QComboBox:focus,
@@ -279,7 +283,9 @@ class OnboardingWizard(QWidget):
         title_row = QHBoxLayout()
         lbl_hdr = QLabel(f"EVE-Sentinel v{__version__} · 新手快速上手引导")
         lbl_hdr.setStyleSheet("font-size: 14px; font-weight: 700; color: #f8fafc;")
-        self.btn_close_x = QPushButton("✕")
+        self.btn_close_x = QPushButton()
+        set_icon(self.btn_close_x, "close")
+        self.btn_close_x.setAccessibleName("关闭引导")
         self.btn_close_x.setFixedSize(28, 28)
         self.btn_close_x.setStyleSheet(
             "padding: 0; border-radius: 14px; background: rgba(255,255,255,0.08); border: none;"
@@ -318,11 +324,13 @@ class OnboardingWizard(QWidget):
         footer.addWidget(self.btn_skip)
         footer.addStretch()
 
-        self.btn_prev = QPushButton("← 上一步")
+        self.btn_prev = QPushButton("上一步")
+        set_icon(self.btn_prev, "arrow-left")
         self.btn_prev.clicked.connect(lambda: self._go_to_step(self.stack.currentIndex() - 1))
         footer.addWidget(self.btn_prev)
 
-        self.btn_next = QPushButton("下一步 →")
+        self.btn_next = QPushButton("下一步")
+        set_icon(self.btn_next, "arrow-right", trailing=True)
         self.btn_next.setProperty("accent", "primary")
         self.btn_next.clicked.connect(lambda: self._go_to_step(self.stack.currentIndex() + 1))
         footer.addWidget(self.btn_next)
@@ -336,6 +344,7 @@ class OnboardingWizard(QWidget):
         self.btn_finish_tour.clicked.connect(lambda: self._finish_and_apply(start_tour=True))
         footer.addWidget(self.btn_finish_tour)
         root.addLayout(footer)
+        refresh_icons(self.card)
 
     @staticmethod
     def _wrap_scroll(inner: QWidget) -> QScrollArea:
@@ -403,7 +412,7 @@ class OnboardingWizard(QWidget):
         lay.setContentsMargins(4, 2, 4, 2)
         lay.setSpacing(8)
 
-        box = QGroupBox("选择要监听的联盟/军团预警频道（对应上方「联盟日志与声音规则」页签）")
+        box = QGroupBox("选择要监听的联盟/军团预警频道（对应上方「日志与声音」页签）")
         bl = QVBoxLayout(box)
 
         hint = QLabel(
@@ -470,7 +479,7 @@ class OnboardingWizard(QWidget):
         self.mode_row_widget.setLayout(mode_row)
         lay.addWidget(self.mode_row_widget)
 
-        self.new_zone_panel = QGroupBox("快速绑定一个 EVE 本地（Local）列表（对应上方「桌面 Local 识别」页签）")
+        self.new_zone_panel = QGroupBox("快速绑定一个 EVE 本地（Local）列表（对应上方「本地识别」页签）")
         nf = QFormLayout(self.new_zone_panel)
         nf.setSpacing(8)
 
@@ -560,7 +569,8 @@ class OnboardingWizard(QWidget):
         al = QHBoxLayout(audio_box)
         lbl_a = QLabel("平时你在电脑前时，敌情会直接通过桌面音效 + 中文语音播报，并在战术星图高亮跳数。")
         lbl_a.setWordWrap(True)
-        self.btn_test_audio = QPushButton("🔊 试听警报音效与中文播报")
+        self.btn_test_audio = QPushButton("试听警报音效与中文播报")
+        set_icon(self.btn_test_audio, "speaker")
         self.btn_test_audio.clicked.connect(self._controller.test_audio)
         al.addWidget(lbl_a, 1)
         al.addWidget(self.btn_test_audio)
@@ -577,7 +587,7 @@ class OnboardingWizard(QWidget):
         gl.addWidget(lbl_g)
         lay.addWidget(guard_box)
 
-        push_box = QGroupBox("3. 手机推送快速绑定（对应上方「手机与 IM 推送中心」页签）")
+        push_box = QGroupBox("3. 手机推送快速绑定（对应上方「推送」页签）")
         pf = QVBoxLayout(push_box)
         top_p = QHBoxLayout()
         top_p.addWidget(QLabel("推送方式："))
@@ -591,7 +601,7 @@ class OnboardingWizard(QWidget):
 
         self.push_stack = QStackedWidget()
         self.push_stack.setStyleSheet("background: transparent;")
-        lbl_none = QLabel("已选择暂不配置手机推送，可随时打开「📱 手机与 IM 推送中心」启用 Bark / ntfy / QQ / 微信等渠道。")
+        lbl_none = QLabel("已选择暂不配置手机推送，可随时打开「推送」页签启用 Bark / ntfy / QQ / 微信等渠道。")
         lbl_none.setWordWrap(True)
         lbl_none.setStyleSheet("color: #94a3b8; padding: 4px 2px;")
         self.push_stack.addWidget(lbl_none)
@@ -696,7 +706,7 @@ class OnboardingWizard(QWidget):
                 )
             else:
                 pill.setStyleSheet(
-                    "background-color: #0d1016; color: #64748b; "
+                    "background-color: #0d1016; color: #94a3b8; "
                     "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px;"
                 )
 

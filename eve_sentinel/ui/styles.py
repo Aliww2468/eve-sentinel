@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 import tempfile
 
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QSlider
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QSlider, QWidget
 
 LEGACY_THEME_ALIASES: dict[str, str] = {
     "modern": "obsidian_white",
@@ -44,7 +45,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_icon": "#eef1f6",
         "text": "#c4c9d4",
         "text_bright": "#e2e6ef",
-        "text_muted": "#72788a",
+        "text_muted": "#858a9a",
         "table_alt": "#0e1015",
         "header_bg": "#111319",
         "map_bg_inner": "#0d0f14",
@@ -85,7 +86,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_icon": "#eef8fa",
         "text": "#c4c9d4",
         "text_bright": "#e2e6ef",
-        "text_muted": "#72788a",
+        "text_muted": "#858a9a",
         "table_alt": "#0e1015",
         "header_bg": "#111319",
         "map_bg_inner": "#0d0f14",
@@ -126,7 +127,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_icon": "#f8f1e1",
         "text": "#c4c9d4",
         "text_bright": "#e2e6ef",
-        "text_muted": "#72788a",
+        "text_muted": "#858a9a",
         "table_alt": "#0e1015",
         "header_bg": "#111319",
         "map_bg_inner": "#0d0f14",
@@ -166,7 +167,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_bg": "#2b6b94",
         "text": "#c4ccd8",
         "text_bright": "#e2e8f0",
-        "text_muted": "#788496",
+        "text_muted": "#828d9e",
         "table_alt": "#0d1118",
         "header_bg": "#111620",
         "map_bg_inner": "#0c1017",
@@ -206,7 +207,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_bg": "#8c6925",
         "text": "#cfc6b6",
         "text_bright": "#efe6d5",
-        "text_muted": "#8c7f6b",
+        "text_muted": "#938672",
         "table_alt": "#120f0b",
         "header_bg": "#16120d",
         "map_bg_inner": "#110e0a",
@@ -246,7 +247,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_bg": "#267358",
         "text": "#c1d6d0",
         "text_bright": "#dff0eb",
-        "text_muted": "#728f89",
+        "text_muted": "#77938d",
         "table_alt": "#0c1314",
         "header_bg": "#10191a",
         "map_bg_inner": "#0b1213",
@@ -286,7 +287,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_bg": "#874e26",
         "text": "#d4c5c1",
         "text_bright": "#ede2df",
-        "text_muted": "#8c7672",
+        "text_muted": "#97837f",
         "table_alt": "#130e0e",
         "header_bg": "#181111",
         "map_bg_inner": "#130c0c",
@@ -326,7 +327,7 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "check_bg": "#684491",
         "text": "#cec7de",
         "text_bright": "#e9e2f5",
-        "text_muted": "#827899",
+        "text_muted": "#8b81a0",
         "table_alt": "#0e0b17",
         "header_bg": "#120f1e",
         "map_bg_inner": "#0f0c19",
@@ -357,13 +358,13 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "btn_pressed": "#cfddee",
         "btn_border": "#b8c8dc",
         "accent": "#0284c7",
-        "accent_strong": "#0284c7",
-        "accent_hover": "#0369a1",
+        "accent_strong": "#0369a1",
+        "accent_hover": "#075985",
         "accent_soft": "#0369a1",
         "accent_bg": "#dbeafe",
         "text": "#1e293b",
         "text_bright": "#0f172a",
-        "text_muted": "#64748b",
+        "text_muted": "#58667a",
         "table_alt": "#f1f5f9",
         "header_bg": "#e2ecf7",
         "map_bg_inner": "#f8fbff",
@@ -381,6 +382,115 @@ THEME_PRESETS: dict[str, dict[str, object]] = {
         "primary_fg": "#ffffff",
     },
 }
+
+# Semantic colors shared by every dark / light preset. Pages refer to these by meaning
+# (see `set_tone`) instead of hard-coding hex values; a preset may override any key.
+_SEMANTIC_DARK: dict[str, object] = {
+    "success": "#4ade80",
+    "warning": "#fbbf24",
+    "danger": "#f87171",
+    "external": "#c4b5fd",
+    "danger_bg": "#181216",
+    "danger_hover": "#26171c",
+    "danger_fg": "#e5a3a8",
+    "danger_border": "#9f353d",
+    "success_bg": "#0f1512",
+    "success_fg": "#75c997",
+    "success_border": "#266e46",
+    "guard_bg": "#1a1610",
+    "guard_hover": "#282013",
+    "guard_fg": "#e6cb93",
+    "guard_border": "#9e7024",
+    "badge_run": ("#0f1512", "#69c98c", "#1b4d30"),
+    "badge_paused": ("#1a140d", "#d9b061", "#63481c"),
+    "alert_critical": ("#450a0a", "#fecaca"),
+    "alert_high": ("#431407", "#fed7aa"),
+    "alert_medium": ("#3b2f0b", "#fef08a"),
+    "alert_info": ("#0f172a", "#cbd5e1"),
+}
+_SEMANTIC_LIGHT: dict[str, object] = {
+    "success": "#137538",
+    "warning": "#92400e",
+    "danger": "#b91c1c",
+    "external": "#6d28d9",
+    "danger_bg": "#fee2e2",
+    "danger_hover": "#fecaca",
+    "danger_fg": "#991b1b",
+    "danger_border": "#ef4444",
+    "success_bg": "#dcfce7",
+    "success_fg": "#166534",
+    "success_border": "#22c55e",
+    "guard_bg": "#fef3c7",
+    "guard_hover": "#fde68a",
+    "guard_fg": "#92400e",
+    "guard_border": "#f59e0b",
+    "badge_run": ("#dcfce7", "#166534", "#16a34a"),
+    "badge_paused": ("#fef3c7", "#92400e", "#d97706"),
+    "alert_critical": ("#fee2e2", "#991b1b"),
+    "alert_high": ("#ffedd5", "#9a3412"),
+    "alert_medium": ("#fef9c3", "#854d0e"),
+    "alert_info": ("#f8fafc", "#334155"),
+}
+for _preset in THEME_PRESETS.values():
+    for _key, _value in (_SEMANTIC_LIGHT if _preset["is_light"] else _SEMANTIC_DARK).items():
+        _preset.setdefault(_key, _value)
+    _preset.setdefault("info", _preset["accent_soft"])
+
+# tone name -> palette key, usable with `set_tone` and as starmap HUD line colors
+TONE_KEYS: dict[str, str] = {
+    "text": "text",
+    "muted": "text_muted",
+    "info": "info",
+    "success": "success",
+    "warning": "warning",
+    "danger": "danger",
+    "external": "external",
+}
+
+
+def repolish(widget: QWidget) -> None:
+    """Re-evaluate QSS property selectors after a dynamic property changed."""
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+def set_tone(widget: QWidget, tone: str, strong: bool = False) -> None:
+    """Color a label by meaning; the active stylesheet resolves it, so theme switches apply live."""
+    if tone not in TONE_KEYS:
+        raise ValueError(f"unknown tone: {tone}")
+    widget.setProperty("tone", tone)
+    widget.setProperty("strong", strong)
+    repolish(widget)
+
+
+def contrast_ratio(fg: str, bg: str) -> float:
+    """WCAG 2 contrast ratio between two opaque colors."""
+    def _lum(color: str) -> float:
+        c = QColor(color)
+        chans = (
+            v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+            for v in (c.redF(), c.greenF(), c.blueF())
+        )
+        return sum(k * v for k, v in zip((0.2126, 0.7152, 0.0722), chans))
+
+    hi, lo = sorted((_lum(fg), _lum(bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+@lru_cache(maxsize=256)
+def ensure_contrast(color: str, bg: str, minimum: float = 4.5) -> str:
+    """Return `color`, lightened or darkened (same hue) until it is readable on `bg`."""
+    if contrast_ratio(color, bg) >= minimum:
+        return color
+    h, sat, light, _ = QColor(color).getHslF()
+    step = 0.02 if QColor(bg).lightnessF() < 0.5 else -0.02
+    while 0.0 < light < 1.0:
+        light = max(0.0, min(1.0, light + step))
+        adjusted = QColor.fromHslF(max(0.0, h), sat, light).name()
+        if contrast_ratio(adjusted, bg) >= minimum:
+            return adjusted
+    return "#ffffff" if step > 0 else "#000000"
 
 
 def normalize_theme_key(theme: str | None) -> str:
@@ -466,17 +576,6 @@ def build_stylesheet(
     r_tab = 8
     r_pane = 10
 
-    danger_bg = "#fee2e2" if is_light else "#181216"
-    danger_hover = "#fecaca" if is_light else "#26171c"
-    danger_fg = "#991b1b" if is_light else "#e5a3a8"
-    danger_bd = "#ef4444" if is_light else "#9f353d"
-    success_bg = "#dcfce7" if is_light else "#0f1512"
-    success_fg = "#166534" if is_light else "#75c997"
-    success_bd = "#22c55e" if is_light else "#266e46"
-    guard_bg = "#fef3c7" if is_light else "#1a1610"
-    guard_hover = "#fde68a" if is_light else "#282013"
-    guard_fg = "#92400e" if is_light else "#e6cb93"
-    guard_bd = "#f59e0b" if is_light else "#9e7024"
     tooltip_bg = "#ffffff" if is_light else str(t["pane_bg"])
     check_bg = str(t.get("check_bg") or t["accent_strong"])
     check_icon = str(t.get("check_icon") or "#ffffff")
@@ -484,6 +583,11 @@ def build_stylesheet(
     primary_bd = str(t.get("primary_border") or t["accent"])
     spin_btn_bg = str(t["btn_bg"])
     icons = _ensure_ui_icons(str(t["text_muted"]), check_icon)
+    run_bg, run_fg, run_bd = t["badge_run"]  # type: ignore[misc]
+    pause_bg, pause_fg, pause_bd = t["badge_paused"]  # type: ignore[misc]
+    tone_rules = "\n".join(
+        f'QLabel[tone="{tone}"] {{ color: {t[key]}; }}' for tone, key in TONE_KEYS.items()
+    )
     tab_sel_border = (
         f"border: 1px solid {t['accent']};"
         if is_light
@@ -502,6 +606,67 @@ QLabel, QCheckBox, QRadioButton {{
 
 QScrollArea, QScrollArea > QWidget > QWidget {{
     background-color: transparent;
+}}
+
+{tone_rules}
+
+QLabel[strong="true"] {{
+    font-weight: 600;
+}}
+
+QLabel[badge] {{
+    border-radius: 12px;
+    padding: 4px 12px;
+    font-weight: 700;
+}}
+
+QLabel[badge="run"] {{
+    background-color: {run_bg};
+    color: {run_fg};
+    border: 1px solid {run_bd};
+}}
+
+QLabel[badge="paused"] {{
+    background-color: {pause_bg};
+    color: {pause_fg};
+    border: 1px solid {pause_bd};
+}}
+
+QScrollArea[surface="preview"], QLabel[surface="preview"] {{
+    background-color: {t["input_bg"]};
+    color: {t["text_muted"]};
+    border: 1px dashed {t["btn_border"]};
+}}
+
+QWidget[surface="menu"] {{
+    background-color: {t["pane_bg"]};
+}}
+
+/* Paused warning: deliberately the same alarming red in every theme */
+QFrame#pausedWarningBanner {{
+    background-color: #991b1b;
+    border: 1px solid #f87171;
+    border-radius: 8px;
+}}
+
+QFrame#pausedWarningBanner QLabel {{
+    color: #fef2f2;
+    font-weight: 700;
+    font-size: 13px;
+    border: none;
+}}
+
+QFrame#pausedWarningBanner QPushButton {{
+    background-color: #15803d;
+    color: #ffffff;
+    border: 1px solid #4ade80;
+    border-radius: 6px;
+    padding: 5px 14px;
+    font-weight: 700;
+}}
+
+QFrame#pausedWarningBanner QPushButton:hover {{
+    background-color: #166534;
 }}
 
 QTabWidget::pane {{
@@ -611,30 +776,51 @@ QPushButton[accent="outline"]:hover {{
 }}
 
 QPushButton[accent="danger"] {{
-    background-color: {danger_bg};
-    border-color: {danger_bd};
-    color: {danger_fg};
+    background-color: {t["danger_bg"]};
+    border-color: {t["danger_border"]};
+    color: {t["danger_fg"]};
 }}
 
 QPushButton[accent="danger"]:hover {{
-    background-color: {danger_hover};
+    background-color: {t["danger_hover"]};
 }}
 
 QPushButton[accent="success"] {{
-    background-color: {success_bg};
-    border-color: {success_bd};
-    color: {success_fg};
+    background-color: {t["success_bg"]};
+    border-color: {t["success_border"]};
+    color: {t["success_fg"]};
 }}
 
 QPushButton[accent="guard"] {{
-    background-color: {guard_bg};
-    border-color: {guard_bd};
-    color: {guard_fg};
+    background-color: {t["guard_bg"]};
+    border-color: {t["guard_border"]};
+    color: {t["guard_fg"]};
 }}
 
 QPushButton[accent="guard"]:hover {{
-    background-color: {guard_hover};
-    border-color: {guard_bd};
+    background-color: {t["guard_hover"]};
+    border-color: {t["guard_border"]};
+}}
+
+QPushButton[accent="status"] {{
+    background-color: transparent;
+    color: {t["text_muted"]};
+    border: none;
+    padding: 2px 8px;
+    font-size: 12px;
+}}
+
+QPushButton[accent="status-new"] {{
+    background-color: transparent;
+    color: {t["success"]};
+    border: none;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+QLineEdit, QTextEdit, QPlainTextEdit {{
+    placeholder-text-color: {t["text_muted"]};
 }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QTextEdit, QPlainTextEdit {{
@@ -799,6 +985,16 @@ QMenu::item {{
 QMenu::item:selected {{
     background-color: {t["accent_bg"]};
     color: {t["text_bright"]};
+}}
+
+QMenu::item:disabled {{
+    color: {t["text_muted"]};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    margin: 4px 8px;
+    background-color: {t["border"]};
 }}
 
 QScrollBar:vertical {{

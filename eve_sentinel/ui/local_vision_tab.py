@@ -36,6 +36,8 @@ from ..core.window_capture import (
 )
 from ..models import LocalWatchZone, RectRegion
 from .region_selector import RegionSelectorOverlay, WindowRegionPickerDialog
+from .icons import set_item_icon
+from .styles import set_tone
 
 
 def _bgr_to_full_pixmap(bgr: np.ndarray) -> QPixmap:
@@ -74,7 +76,7 @@ class FullPreviewDialog(QDialog):
         top = QHBoxLayout()
         lbl_sum = QLabel(summary)
         lbl_sum.setWordWrap(True)
-        lbl_sum.setStyleSheet("color: #7dd3fc; font-weight: 600;")
+        set_tone(lbl_sum, "info", strong=True)
         top.addWidget(lbl_sum, 1)
 
         btn_1x = QPushButton("100%")
@@ -201,7 +203,8 @@ class LocalVisionTab(QWidget):
             "「自身无标抵消 = 1」，全友军星系不会误报白名。"
         )
         tip.setWordWrap(True)
-        tip.setStyleSheet("color: #94a3b8; font-size: 12px; padding-top: 4px;")
+        set_tone(tip, "muted")
+        tip.setStyleSheet("font-size: 12px; padding-top: 4px;")
         left_layout.addWidget(tip)
         left_box.setFixedWidth(250)
         root.addWidget(left_box)
@@ -261,7 +264,7 @@ class LocalVisionTab(QWidget):
         # Member list region row
         member_row = QHBoxLayout()
         self.lbl_member_rect = QLabel("未框选")
-        self.lbl_member_rect.setStyleSheet("color: #7dd3fc;")
+        set_tone(self.lbl_member_rect, "info")
         self.btn_pick_member = QPushButton("框选成员列表区")
         self.btn_pick_member.setProperty("accent", "primary")
         self.btn_pick_member.clicked.connect(lambda: self._start_pick("member"))
@@ -275,7 +278,7 @@ class LocalVisionTab(QWidget):
         # Header count region row
         header_row = QHBoxLayout()
         self.lbl_header_rect = QLabel("未框选")
-        self.lbl_header_rect.setStyleSheet("color: #7dd3fc;")
+        set_tone(self.lbl_header_rect, "info")
         self.btn_pick_header = QPushButton("框选顶部人数栏")
         self.btn_pick_header.setProperty("accent", "primary")
         self.btn_pick_header.clicked.connect(lambda: self._start_pick("header"))
@@ -378,7 +381,6 @@ class LocalVisionTab(QWidget):
 
         self.lbl_preview_summary = QLabel("点击左侧按钮对当前监控区抓屏一次，核对标注框与人数识别是否准确。")
         self.lbl_preview_summary.setWordWrap(True)
-        self.lbl_preview_summary.setStyleSheet("color: #cbd5e1;")
 
         p_btn_row.addWidget(self.btn_preview)
         p_btn_row.addWidget(self.btn_popout)
@@ -393,24 +395,22 @@ class LocalVisionTab(QWidget):
         self.member_scroll.setWidgetResizable(False)
         self.member_scroll.setMinimumHeight(320)
         self.member_scroll.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
-        self.member_scroll.setStyleSheet(
-            "QScrollArea { background-color: #070b11; border: 1px dashed #24364d; }"
-        )
+        self.member_scroll.setProperty("surface", "preview")
         self.lbl_member_preview = QLabel("成员列表标注预览（抓屏后可上下滚动查看全部行）")
         self.lbl_member_preview.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
-        self.lbl_member_preview.setStyleSheet("background-color: transparent; color: #64748b; padding: 8px;")
+        set_tone(self.lbl_member_preview, "muted")
+        self.lbl_member_preview.setStyleSheet("background-color: transparent; padding: 8px;")
         self.member_scroll.setWidget(self.lbl_member_preview)
 
         # Right side: header count preview
         header_panel = QVBoxLayout()
         hdr_title = QLabel("标题人数区域预览")
-        hdr_title.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        set_tone(hdr_title, "muted")
+        hdr_title.setStyleSheet("font-size: 12px;")
         self.lbl_header_preview = QLabel("尚未抓屏")
         self.lbl_header_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_header_preview.setMinimumSize(180, 110)
-        self.lbl_header_preview.setStyleSheet(
-            "background-color: #070b11; border: 1px dashed #24364d; color: #64748b;"
-        )
+        self.lbl_header_preview.setProperty("surface", "preview")
         header_panel.addWidget(hdr_title)
         header_panel.addWidget(self.lbl_header_preview)
         header_panel.addStretch()
@@ -430,13 +430,21 @@ class LocalVisionTab(QWidget):
             return self._zones[idx]
         return None
 
+    @staticmethod
+    def _show_zone_state(item: QListWidgetItem, zone: LocalWatchZone) -> None:
+        if zone.enabled:
+            set_item_icon(item, "check-circle", "success")
+        else:
+            set_item_icon(item, "ring", "muted")
+        item.setToolTip("已启用" if zone.enabled else "未启用")
+
     def _refresh_zone_list(self, select_idx: int = 0) -> None:
         self.zone_list.blockSignals(True)
         self.zone_list.clear()
         for z in self._zones:
-            prefix = "● " if z.enabled else "○ "
             tag = "[窗口] " if z.capture_mode == "window" else "[桌面] "
-            item = QListWidgetItem(f"{prefix}{tag}{z.name}")
+            item = QListWidgetItem(f"{tag}{z.name}")
+            self._show_zone_state(item, z)
             self.zone_list.addItem(item)
         self.zone_list.blockSignals(False)
 
@@ -558,9 +566,9 @@ class LocalVisionTab(QWidget):
 
         idx = self.zone_list.currentRow()
         if 0 <= idx < self.zone_list.count():
-            prefix = "● " if z.enabled else "○ "
             tag = "[窗口] " if z.capture_mode == "window" else "[桌面] "
-            self.zone_list.item(idx).setText(f"{prefix}{tag}{z.name}")
+            self.zone_list.item(idx).setText(f"{tag}{z.name}")
+            self._show_zone_state(self.zone_list.item(idx), z)
         self.zones_changed.emit(self.get_zones())
 
     def _add_zone(self) -> None:

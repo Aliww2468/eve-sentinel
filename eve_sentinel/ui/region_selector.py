@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QKeyEvent, QMouseEven
 from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout, QWidget
 
 from ..models import RectRegion
+from .styles import set_tone
 
 
 class RegionSelectorOverlay(QWidget):
@@ -275,7 +276,8 @@ class WindowRegionPickerDialog(QDialog):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
         lbl = QLabel(f"{hint_text}  （目标窗口：{window_title} · {w}×{h} px）")
-        lbl.setStyleSheet("color: #7dd3fc; font-weight: 600; padding: 2px 4px;")
+        set_tone(lbl, "info", strong=True)
+        lbl.setStyleSheet("padding: 2px 4px;")
         layout.addWidget(lbl)
 
         self._canvas = _WindowCropCanvas(pix, self)

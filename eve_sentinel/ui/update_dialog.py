@@ -30,6 +30,8 @@ from ..core.updater import (
     launch_installer_and_upgrade,
     relaunch_current_app,
 )
+from .icons import refresh_icons, set_icon
+from .styles import set_tone
 
 
 def _format_size(n_bytes: int) -> str:
@@ -78,19 +80,23 @@ class UpdateDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
 
-        title = QLabel(
-            f"检测到新版本：<b>v{self._release.version}</b>"
-            f"  <span style='color:#94a3b8;'>（当前版本 v{self._current_version}）</span>"
-        )
-        title.setStyleSheet("font-size: 15px; color: #7dd3fc;")
-        layout.addWidget(title)
+        title_row = QHBoxLayout()
+        title = QLabel(f"检测到新版本：<b>v{self._release.version}</b>")
+        title.setStyleSheet("font-size: 15px;")
+        set_tone(title, "info")
+        lbl_current = QLabel(f"（当前版本 v{self._current_version}）")
+        lbl_current.setStyleSheet("font-size: 15px;")
+        set_tone(lbl_current, "muted")
+        title_row.addWidget(title)
+        title_row.addWidget(lbl_current, 1)
+        layout.addLayout(title_row)
 
         meta_parts = []
         if self._release.published_at:
             meta_parts.append(f"发布时间：{self._release.published_at[:10]}")
         if self._release.patch_name:
             meta_parts.append(
-                f"⚡ 增量补丁：{self._release.patch_name}（{_format_size(self._release.patch_size)}）"
+                f"增量补丁：{self._release.patch_name}（{_format_size(self._release.patch_size)}）"
             )
         if self._release.installer_name:
             meta_parts.append(
@@ -99,12 +105,13 @@ class UpdateDialog(QDialog):
         elif not self._release.patch_name:
             meta_parts.append("该版本未附带更新文件，请前往 GitHub 页面手动下载")
         lbl_meta = QLabel("  ·  ".join(meta_parts))
-        lbl_meta.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        set_tone(lbl_meta, "muted")
+        lbl_meta.setStyleSheet("font-size: 12px;")
         lbl_meta.setWordWrap(True)
         layout.addWidget(lbl_meta)
 
         lbl_notes = QLabel("更新日志：")
-        lbl_notes.setStyleSheet("font-weight: 600; color: #cbd5e1;")
+        lbl_notes.setStyleSheet("font-weight: 600;")
         layout.addWidget(lbl_notes)
 
         self.notes_box = QPlainTextEdit()
@@ -113,8 +120,9 @@ class UpdateDialog(QDialog):
         layout.addWidget(self.notes_box, 1)
 
         self.chk_use_patch = QCheckBox(
-            f"⚡ 使用增量极速更新（仅 {_format_size(self._release.patch_size)}，秒级完成；不勾选则下载全量安装包）"
+            f"使用增量极速更新（仅 {_format_size(self._release.patch_size)}，秒级完成；不勾选则下载全量安装包）"
         )
+        set_icon(self.chk_use_patch, "bolt")
         self.chk_use_patch.setVisible(bool(self._release.patch_url))
         self.chk_use_patch.setChecked(bool(self._release.patch_url))
         self.chk_use_patch.toggled.connect(self._sync_mode_ui)
@@ -131,7 +139,7 @@ class UpdateDialog(QDialog):
         layout.addWidget(self.progress)
 
         self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #38bdf8;")
+        set_tone(self.lbl_status, "info")
         self.lbl_status.setVisible(False)
         layout.addWidget(self.lbl_status)
 
@@ -142,12 +150,13 @@ class UpdateDialog(QDialog):
         self.btn_open_web.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(self._release.html_url))
         )
-        self.btn_local_pkg = QPushButton("📂 本地安装包/补丁")
+        self.btn_local_pkg = QPushButton("本地安装包/补丁")
+        set_icon(self.btn_local_pkg, "folder")
         self.btn_local_pkg.setToolTip("支持选择群里收到的增量补丁 (.zip) 或全量安装包 (.exe)")
         self.btn_local_pkg.clicked.connect(self._upgrade_from_local_installer)
         self.btn_later = QPushButton("稍后提醒")
         self.btn_later.clicked.connect(self._on_cancel_or_close)
-        self.btn_update = QPushButton("⚡ 增量极速更新" if self._release.patch_url else "立即下载并更新")
+        self.btn_update = QPushButton("增量极速更新" if self._release.patch_url else "立即下载并更新")
         self.btn_update.setProperty("accent", "primary")
         self.btn_update.setEnabled(bool(self._release.patch_url or self._release.installer_url))
         self.btn_update.clicked.connect(self._start_download)
@@ -160,6 +169,7 @@ class UpdateDialog(QDialog):
         btn_row.addWidget(self.btn_update)
         layout.addLayout(btn_row)
         self._sync_mode_ui()
+        refresh_icons(self)
 
     def _use_patch_mode(self) -> bool:
         return bool(
@@ -174,7 +184,8 @@ class UpdateDialog(QDialog):
             and bool(self._release.installer_url and self._release.installer_name.lower().endswith(".exe"))
         )
         if not self._downloading:
-            self.btn_update.setText("⚡ 增量极速更新" if use_patch else "立即下载并更新")
+            self.btn_update.setText("增量极速更新" if use_patch else "立即下载并更新")
+            set_icon(self.btn_update, "bolt" if use_patch else "download")
 
     def _skip_this_version(self) -> None:
         if self._on_skip_version:
@@ -203,7 +214,7 @@ class UpdateDialog(QDialog):
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.lbl_status.setVisible(True)
-        self.lbl_status.setStyleSheet("color: #38bdf8;")
+        set_tone(self.lbl_status, "info")
         self.lbl_status.setText(
             "正在下载增量补丁包..." if use_patch else "正在连接 GitHub 下载新版本安装包（支持断点续传）..."
         )
@@ -232,7 +243,7 @@ class UpdateDialog(QDialog):
         threading.Thread(target=_worker, name="EVE-UpdateDownloader", daemon=True).start()
 
     def _on_status_ui(self, msg: str) -> None:
-        self.lbl_status.setStyleSheet("color: #fbbf24;")
+        set_tone(self.lbl_status, "warning")
         self.lbl_status.setText(msg)
 
     def _upgrade_from_local_installer(self) -> None:
@@ -256,7 +267,7 @@ class UpdateDialog(QDialog):
         res = apply_patch_archive(patch_zip, expected_runtime_compat=RUNTIME_COMPAT)
         if res.needs_full_installer and self._release.installer_url:
             self.lbl_status.setVisible(True)
-            self.lbl_status.setStyleSheet("color: #fbbf24;")
+            set_tone(self.lbl_status, "warning")
             self.lbl_status.setText(f"{res.message}，正在自动切换下载全量安装包...")
             self.chk_use_patch.setChecked(False)
             self.chk_use_patch.setEnabled(False)
@@ -266,7 +277,7 @@ class UpdateDialog(QDialog):
             QMessageBox.warning(self, "应用增量补丁失败", res.message)
             return
         self.lbl_status.setVisible(True)
-        self.lbl_status.setStyleSheet("color: #4ade80;")
+        set_tone(self.lbl_status, "success")
         self.lbl_status.setText("增量补丁部署完成，正在无缝重启...")
         relaunch_current_app()
         self.accept()
@@ -287,7 +298,7 @@ class UpdateDialog(QDialog):
             self._on_request_app_quit()
 
     def _on_progress_ui(self, downloaded: int, total: int) -> None:
-        self.lbl_status.setStyleSheet("color: #38bdf8;")
+        set_tone(self.lbl_status, "info")
         if total > 0:
             pct = max(0, min(100, int(downloaded * 100 / total)))
             self.progress.setRange(0, 100)
@@ -310,14 +321,14 @@ class UpdateDialog(QDialog):
             self.btn_skip.setEnabled(True)
             self.btn_later.setText("稍后提醒")
             self.progress.setRange(0, 100)
-            self.lbl_status.setStyleSheet("color: #f87171;")
+            set_tone(self.lbl_status, "danger")
             self.lbl_status.setText(f"下载中断（已保留已下进度，可直接点重试续传）：{payload}")
             return
 
         pkg_path = Path(payload)
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
-        self.lbl_status.setStyleSheet("color: #4ade80;")
+        set_tone(self.lbl_status, "success")
         if was_patch or pkg_path.suffix.lower() == ".zip":
             self.lbl_status.setText("增量补丁下载完成，正在校验 SHA-256 并部署...")
             self._apply_patch_and_restart(pkg_path)

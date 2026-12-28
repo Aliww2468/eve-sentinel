@@ -148,9 +148,9 @@ def test_gui_offscreen_smoke(tmp_path) -> None:
         assert controller.config.minimize_to_tray is False
         assert win.chk_min_tray.isChecked() is False
         assert win.starmap_view._hud_threats_expanded is False
-        win.btn_hide_hud.setChecked(True)
+        win.act_hide_hud.setChecked(True)
         assert win.starmap_view._hud_hidden_all is True
-        win.btn_hide_hud.setChecked(False)
+        win.act_hide_hud.setChecked(False)
         assert win.starmap_view._hud_hidden_all is False
         # Simulate an alert through controller into table
         controller.trigger_simulated_alert(critical=False)
@@ -589,7 +589,7 @@ def test_system_name_chinese_default_and_toggle(tmp_path) -> None:
     try:
         # Default is Chinese
         assert win.starmap_view.name_lang == "zh"
-        assert "中文" in win.btn_name_lang.text()
+        assert "中文" in win.act_name_lang.text()
         assert win.combo_name_lang.currentData() == "zh"
         forge_idx = win.combo_region.findData(jita.region_id)
         assert forge_idx >= 0
@@ -609,17 +609,17 @@ def test_system_name_chinese_default_and_toggle(tmp_path) -> None:
         assert win.alert_table.item(0, 3).text() == "吉他 (1跳)"
 
         # Click toolbar toggle -> switches to English everywhere and persists
-        win.btn_name_lang.click()
+        win.act_name_lang.trigger()
         app.processEvents()
         assert win.starmap_view.name_lang == "en"
-        assert "EN" in win.btn_name_lang.text()
+        assert "EN" in win.act_name_lang.text()
         assert win.combo_name_lang.currentData() == "en"
         assert win.combo_region.itemText(win.combo_region.findData(jita.region_id)) == "The Forge"
         assert win.alert_table.item(0, 3).text() == "Jita (1跳)"
         assert load_config(path=cfg_file).system_name_lang == "en"
 
         # Click again -> switches back to Chinese
-        win.btn_name_lang.click()
+        win.act_name_lang.trigger()
         app.processEvents()
         assert win.starmap_view.name_lang == "zh"
         assert win.alert_table.item(0, 3).text() == "吉他 (1跳)"
@@ -882,11 +882,13 @@ def test_github_announcement_feed_cache_unread_badge_and_dialog(monkeypatch, tmp
     win = MainWindow(ctrl)
     try:
         win._on_announcement_feed_done(feed)
-        assert "新" in win.btn_announcements.text()
-        assert win.btn_announcements.property("accent") == "guard"
+        assert "新" in win.act_announcements.text()
+        assert "新" in win.btn_more.text()
+        assert win.btn_more.property("accent") == "guard"
 
         win._mark_announcement_read(feed)
-        assert "新" not in win.btn_announcements.text()
+        assert "新" not in win.act_announcements.text()
+        assert "新" not in win.btn_more.text()
         assert load_config(path=cfg_file).last_read_announcement_id == feed.fingerprint
 
         # AnnouncementDialog renders pinned notice + 2 releases, upgrade button visible for newer v1.1.0

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Optional
@@ -17,6 +19,7 @@ from PySide6.QtGui import (
     QFont,
     QIcon,
     QPainter,
+    QPalette,
     QPen,
     QPixmap,
     QRadialGradient,
@@ -52,6 +55,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from .. import RUNTIME_COMPAT, __version__
@@ -85,6 +89,13 @@ from ..models import (
 )
 from ..notifiers.providers import NotifyResult
 from .announcement_dialog import AnnouncementDialog
+from .icons import (
+    IconLabel,
+    refresh_icons,
+    set_action_icon,
+    set_icon,
+    set_tab_icon,
+)
 from .local_vision_tab import LocalVisionTab
 from .mods_tab import ModsTab
 from .notifiers_tab import NotifiersTab
@@ -100,8 +111,21 @@ from .styles import (
     install_wheel_guard,
     make_smooth_font,
     normalize_theme_key,
+    repolish,
+    set_tone,
 )
 from .update_dialog import UpdateDialog
+
+# Written on their own as soon as they change (zone editor, tab bar, Mod center, dialogs),
+# so they never count as unsaved edits
+AUTO_SAVED_CONFIG_KEYS = (
+    "local_zones",
+    "tab_order",
+    "enabled_mods",
+    "skipped_update_version",
+    "last_read_announcement_id",
+    "onboarding_completed",
+)
 
 
 def create_sentinel_icon() -> QIcon:
@@ -150,6 +174,11 @@ def create_sentinel_icon() -> QIcon:
 
 
 _create_sentinel_icon = create_sentinel_icon
+
+
+def short_mod_name(name: str) -> str:
+    """Tab label for a Mod: the part before the first bracket, or the full name if that is empty."""
+    return re.split(r"[（(]", name, maxsplit=1)[0].strip() or name
 
 
 def create_paused_sentinel_icon() -> QIcon:
@@ -202,6 +231,8 @@ class MainWindow(QMainWindow):
         self._applying_tab_order = False
         self._tour_overlay: Optional[SpotlightTourOverlay] = None
         self._wizard_overlay: Optional[OnboardingWizard] = None
+        # Settings as shown right after load / save; None until the window is fully built
+        self._saved_ui_state: Optional[dict[str, object]] = None
         self._paused_since: Optional[float] = None
         self._last_pause_remind_ts: float = 0.0
         self._paused_timer = QTimer(self)
@@ -236,6 +267,8 @@ class MainWindow(QMainWindow):
         else:
             self._on_running_changed(False)
         self._sync_hud_from_config()
+        self._connect_unsaved_tracking()
+        self._mark_ui_saved()
         self.update_check_done.connect(self._on_update_check_done)
         self.announcement_feed_done.connect(self._on_announcement_feed_done)
 
@@ -264,48 +297,27 @@ class MainWindow(QMainWindow):
         top_bar = QHBoxLayout()
         top_bar.setSpacing(10)
 
-        self.lbl_run_badge = QLabel("● 监控运行中")
-        self.lbl_run_badge.setStyleSheet(
-            "background-color: #14532d; color: #86efac; border: 1px solid #22c55e; "
-            "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
-        )
+        self.lbl_run_badge = IconLabel("dot", "监控运行中")
+        self.lbl_run_badge.setProperty("badge", "run")
         top_bar.addWidget(self.lbl_run_badge)
 
-        self.lbl_starmap_info = QLabel(
-            f"星图库：{self._controller.starmap.system_count} 星系"
-        )
-        self.lbl_starmap_info.setStyleSheet("color: #8b92a5; font-weight: 600;")
-        top_bar.addWidget(self.lbl_starmap_info)
         top_bar.addStretch()
 
-        self.btn_announcements = QPushButton("📢 公告栏")
-        self.btn_announcements.setToolTip("查看来自 GitHub 的置顶公告与历次版本更新日志")
-        self.btn_announcements.clicked.connect(self._open_announcement_dialog)
-        top_bar.addWidget(self.btn_announcements)
-
-        self.btn_onboarding = QPushButton("🧭 新手引导")
-        self.btn_onboarding.setToolTip("随时重新打开 4 步快速配置向导，或观看主界面关键按钮高亮导览")
-        onb_menu = QMenu(self)
-        act_wiz = QAction("快速配置向导（4 步）", self)
-        act_wiz.triggered.connect(lambda: self._open_onboarding_wizard(manual=True))
-        act_tour = QAction("主界面高亮导览（20 秒）", self)
-        act_tour.triggered.connect(self._start_spotlight_tour)
-        onb_menu.addAction(act_wiz)
-        onb_menu.addAction(act_tour)
-        self.btn_onboarding.setMenu(onb_menu)
-        top_bar.addWidget(self.btn_onboarding)
-
         self.btn_toggle_run = QPushButton("暂停监控")
+        set_icon(self.btn_toggle_run, "pause")
         self.btn_toggle_run.clicked.connect(self._toggle_running)
         top_bar.addWidget(self.btn_toggle_run)
 
         self.btn_mute = QPushButton("静音声音")
         self.btn_mute.setCheckable(True)
+        self.btn_mute.setToolTip("点击关闭电脑端警报音与语音播报")
+        set_icon(self.btn_mute, "speaker")
         self.btn_mute.toggled.connect(self._on_mute_toggled)
         top_bar.addWidget(self.btn_mute)
 
-        self.btn_guard = QPushButton("○ 开启驻守 (推手机)")
+        self.btn_guard = QPushButton("开启驻守 (推手机)")
         self.btn_guard.setCheckable(True)
+        set_icon(self.btn_guard, "phone")
         self.btn_guard.setToolTip(
             "未开启 = 你在电脑前，仅电脑端星图与声音告警，不打扰手机；\n"
             "开启驻守 = 离开电脑值守，触发预警时自动向手机推送通知。"
@@ -313,51 +325,37 @@ class MainWindow(QMainWindow):
         self.btn_guard.toggled.connect(self._on_guard_toggled)
         top_bar.addWidget(self.btn_guard)
 
-        self.btn_sim_intel = QPushButton("模拟联盟预警")
-        self.btn_sim_intel.clicked.connect(
-            lambda: self._controller.trigger_simulated_alert(critical=False)
-        )
-        top_bar.addWidget(self.btn_sim_intel)
-
-        self.btn_sim_local = QPushButton("模拟本地进敌")
-        self.btn_sim_local.setProperty("accent", "danger")
-        self.btn_sim_local.clicked.connect(
-            lambda: self._controller.trigger_simulated_alert(critical=True)
-        )
-        top_bar.addWidget(self.btn_sim_local)
+        self.lbl_unsaved = QLabel("有未保存的更改")
+        set_tone(self.lbl_unsaved, "warning", strong=True)
+        self.lbl_unsaved.setStyleSheet("font-size: 12px;")
+        self.lbl_unsaved.setVisible(False)
+        top_bar.addWidget(self.lbl_unsaved)
 
         self.btn_save_all = QPushButton("保存并应用全部设置")
         self.btn_save_all.setProperty("accent", "primary")
         self.btn_save_all.clicked.connect(self._save_all_settings)
         top_bar.addWidget(self.btn_save_all)
 
+        self.btn_more = QPushButton("更多")
+        self.btn_more.setToolTip("公告栏、新手引导与模拟预警演练")
+        self.btn_more.setMenu(self._build_more_menu())
+        top_bar.addWidget(self.btn_more)
+
         main_layout.addLayout(top_bar)
 
         # Prominent warning banner shown whenever monitoring is paused
         self.paused_banner = QFrame()
         self.paused_banner.setObjectName("pausedWarningBanner")
-        self.paused_banner.setStyleSheet(
-            "QFrame#pausedWarningBanner { "
-            "background-color: rgba(153, 27, 27, 0.92); "
-            "border: 1px solid #f87171; border-radius: 8px; }"
-        )
         pb_row = QHBoxLayout(self.paused_banner)
         pb_row.setContentsMargins(14, 8, 12, 8)
         pb_row.setSpacing(12)
-        self.lbl_paused_banner = QLabel(
-            "⚠ 监控已暂停 — 当前不会检测红名、联盟报点与本地视觉进敌！"
+        self.lbl_paused_banner = IconLabel(
+            "alert", "监控已暂停 — 当前不会检测红名、联盟报点与本地视觉进敌！"
         )
         self.lbl_paused_banner.setWordWrap(True)
-        self.lbl_paused_banner.setStyleSheet(
-            "color: #fef2f2; font-weight: 700; font-size: 13px; background: transparent; border: none;"
-        )
-        self.btn_resume_banner = QPushButton("▶ 立即恢复监控")
+        self.btn_resume_banner = QPushButton("立即恢复监控")
+        set_icon(self.btn_resume_banner, "play")
         self.btn_resume_banner.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_resume_banner.setStyleSheet(
-            "QPushButton { background-color: #16a34a; color: #ffffff; "
-            "border: 1px solid #4ade80; border-radius: 6px; padding: 5px 14px; font-weight: 700; }"
-            "QPushButton:hover { background-color: #15803d; }"
-        )
         self.btn_resume_banner.clicked.connect(self._resume_monitoring)
         pb_row.addWidget(self.lbl_paused_banner, 1)
         pb_row.addWidget(self.btn_resume_banner)
@@ -369,7 +367,7 @@ class MainWindow(QMainWindow):
         self.tabs.setMovable(True)
         self.dashboard_tab = self._build_dashboard_tab()
         self.dashboard_tab.setProperty("_tab_key", "dashboard")
-        self.tabs.addTab(self.dashboard_tab, "◎ 战术星图（主界面）")
+        self._add_main_tab(self.dashboard_tab, "starmap", "星图", "战术星图（主界面）")
 
         self.vision_tab = LocalVisionTab(
             controller=self._controller,
@@ -378,19 +376,19 @@ class MainWindow(QMainWindow):
         )
         self.vision_tab.zones_changed.connect(self._on_zones_changed)
         self.vision_tab.setProperty("_tab_key", "vision")
-        self.tabs.addTab(self.vision_tab, "◉ 桌面 Local 识别（多开）")
+        self._add_main_tab(self.vision_tab, "eye", "本地识别", "桌面 Local 识别（多开）")
 
         self.intel_rules_tab = self._build_intel_rules_tab()
         self.intel_rules_tab.setProperty("_tab_key", "intel")
-        self.tabs.addTab(self.intel_rules_tab, "📜 联盟日志与声音规则")
+        self._add_main_tab(self.intel_rules_tab, "document", "日志与声音", "联盟日志与声音规则")
 
         self.notifiers_tab = NotifiersTab(self._controller)
         self.notifiers_tab.setProperty("_tab_key", "notifiers")
-        self.tabs.addTab(self.notifiers_tab, "📱 手机与 IM 推送中心")
+        self._add_main_tab(self.notifiers_tab, "phone", "推送", "手机与 IM 推送中心")
 
         self.general_settings_tab = self._build_general_settings_tab()
         self.general_settings_tab.setProperty("_tab_key", "general")
-        self.tabs.addTab(self.general_settings_tab, "◈ 通用与默认设置")
+        self._add_main_tab(self.general_settings_tab, "sliders", "设置", "通用与默认设置")
 
         self.mods_tab = ModsTab(
             controller=self._controller,
@@ -398,7 +396,7 @@ class MainWindow(QMainWindow):
             show_parent_window=self._restore_from_pick,
         )
         self.mods_tab.setProperty("_tab_key", "mods")
-        self.tabs.addTab(self.mods_tab, "🧩 Mod 扩展中心")
+        self._add_main_tab(self.mods_tab, "puzzle", "扩展", "Mod 扩展中心")
 
         tab_bar = self.tabs.tabBar()
         tab_bar.tabMoved.connect(self._on_tab_moved)
@@ -411,12 +409,58 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("EVE-Sentinel 已就绪")
         self.btn_status_update = QPushButton(f"v{__version__} · 检查更新")
         self.btn_status_update.setFlat(True)
-        self.btn_status_update.setStyleSheet(
-            "color: #8b92a5; padding: 2px 8px; border: none; font-size: 12px;"
-        )
+        self.btn_status_update.setProperty("accent", "status")
         self.btn_status_update.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_status_update.clicked.connect(lambda: self._start_update_check(manual=True))
         self.statusBar().addPermanentWidget(self.btn_status_update)
+
+    def _add_main_tab(self, page: QWidget, icon: str, label: str, full_name: str) -> None:
+        """Append a tab with a short label; the full name goes to its tooltip."""
+        # A bare "&" would be swallowed as a keyboard mnemonic
+        idx = self.tabs.addTab(page, label.replace("&", "&&"))
+        self.tabs.setTabToolTip(idx, full_name)
+        set_tab_icon(self.tabs, page, icon)
+
+    def _build_more_menu(self) -> QMenu:
+        """Low-frequency top bar actions, collected behind the「更多」button."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+
+        self.act_announcements = menu.addAction("公告栏")
+        set_action_icon(self.act_announcements, "megaphone")
+        self.act_announcements.setToolTip("查看来自 GitHub 的置顶公告与历次版本更新日志")
+        self.act_announcements.triggered.connect(self._open_announcement_dialog)
+
+        self.menu_onboarding = menu.addMenu("新手引导")
+        set_action_icon(self.menu_onboarding.menuAction(), "compass")
+        self.act_onboarding_wizard = self.menu_onboarding.addAction("快速配置向导（4 步）")
+        set_action_icon(self.act_onboarding_wizard, "compass")
+        self.act_onboarding_wizard.triggered.connect(
+            lambda: self._open_onboarding_wizard(manual=True)
+        )
+        self.act_onboarding_tour = self.menu_onboarding.addAction("主界面高亮导览（20 秒）")
+        set_action_icon(self.act_onboarding_tour, "bulb")
+        self.act_onboarding_tour.triggered.connect(self._start_spotlight_tour)
+
+        menu.addSeparator()
+        self.act_sim_intel = menu.addAction("模拟联盟预警")
+        set_action_icon(self.act_sim_intel, "document")
+        self.act_sim_intel.triggered.connect(
+            lambda: self._controller.trigger_simulated_alert(critical=False)
+        )
+        self.act_sim_local = menu.addAction("模拟本地进敌")
+        set_action_icon(self.act_sim_local, "eye")
+        self.act_sim_local.triggered.connect(
+            lambda: self._controller.trigger_simulated_alert(critical=True)
+        )
+
+        menu.addSeparator()
+        self.act_starmap_info = menu.addAction(
+            f"星图库：{self._controller.starmap.system_count} 星系"
+        )
+        set_action_icon(self.act_starmap_info, "starmap")
+        self.act_starmap_info.setEnabled(False)
+        return menu
 
     def _build_dashboard_tab(self) -> QWidget:
         page = QWidget()
@@ -441,7 +485,7 @@ class MainWindow(QMainWindow):
 
         feed_tools = QHBoxLayout()
         self.lbl_notify_receipt = QLabel("手机推送状态：尚无发送记录")
-        self.lbl_notify_receipt.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_notify_receipt, "muted")
         btn_clear_feed = QPushButton("清空记录")
         btn_clear_feed.clicked.connect(self._clear_alert_table)
         feed_tools.addWidget(self.lbl_notify_receipt, 1)
@@ -503,11 +547,6 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.lbl_region)
         bar.addWidget(self.combo_region)
 
-        self.btn_name_lang = QPushButton("中/英: 中文" if init_lang == "zh" else "中/英: EN")
-        self.btn_name_lang.setToolTip("一键切换星系与星域名显示语言（中文优先 ⇄ 英文原名）")
-        self.btn_name_lang.clicked.connect(self._toggle_system_name_lang)
-        bar.addWidget(self.btn_name_lang)
-
         self.lbl_map_range = QLabel("视野:")
         self.spin_map_range = QSpinBox()
         self.spin_map_range.setRange(1, 12)
@@ -519,7 +558,9 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.spin_map_range)
 
         self.edit_map_search = QLineEdit()
-        self.edit_map_search.setPlaceholderText("搜索星系（中/英均可，如 吉他、TDP-T3）回车定位…")
+        self.edit_map_search.setPlaceholderText("搜索星系…")
+        self.edit_map_search.setToolTip("搜索星系（中/英均可，如 吉他、TDP-T3），回车定位")
+        self.edit_map_search.setMinimumWidth(120)
         self.edit_map_search.setClearButtonEnabled(True)
         self._map_completer = QCompleter(
             self._controller.starmap.all_completion_labels(lang=init_lang), self
@@ -549,24 +590,45 @@ class MainWindow(QMainWindow):
         self.combo_focus_char.currentIndexChanged.connect(self._on_focus_char_changed)
         bar.addWidget(self.combo_focus_char)
 
-        btn_self = QPushButton("◎ 回到位置")
+        btn_self = QPushButton("回到位置")
+        set_icon(btn_self, "crosshair")
         btn_self.setProperty("accent", "outline")
         btn_self.setToolTip("将当前选定视角角色所在星系居中并放大到清晰战术视野")
         btn_self.clicked.connect(self._on_map_focus_self)
         bar.addWidget(btn_self)
 
-        btn_fit_all = QPushButton("全图")
-        btn_fit_all.setToolTip("缩放适应当前整个星域总览")
-        btn_fit_all.clicked.connect(lambda: self.starmap_view.reset_view())
-        bar.addWidget(btn_fit_all)
+        self.btn_map_options = QPushButton("显示选项")
+        self.btn_map_options.setToolTip("全图、名称语言、浮层、标记保留时间与清除标记")
+        self.btn_map_options.setMenu(self._build_map_options_menu(init_lang))
+        bar.addWidget(self.btn_map_options)
+        return bar
 
-        self.btn_hide_hud = QPushButton("隐藏浮层")
-        self.btn_hide_hud.setCheckable(True)
-        self.btn_hide_hud.setToolTip("一键彻底隐藏/显示星图左上与右上浮层卡片（也可直接点击浮层标题单独收起）")
-        self.btn_hide_hud.toggled.connect(self._on_hide_hud_toggled)
-        bar.addWidget(self.btn_hide_hud)
+    def _build_map_options_menu(self, init_lang: str) -> QMenu:
+        """Low-frequency starmap options, collected behind the「显示选项」button."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
 
-        bar.addWidget(QLabel("保留:"))
+        self.act_fit_all = menu.addAction("全图")
+        set_action_icon(self.act_fit_all, "expand")
+        self.act_fit_all.setToolTip("缩放适应当前整个星域总览")
+        self.act_fit_all.triggered.connect(lambda: self.starmap_view.reset_view())
+
+        self.act_name_lang = menu.addAction("中/英: 中文" if init_lang == "zh" else "中/英: EN")
+        set_action_icon(self.act_name_lang, "globe")
+        self.act_name_lang.setToolTip("一键切换星系与星域名显示语言（中文优先 ⇄ 英文原名）")
+        self.act_name_lang.triggered.connect(self._toggle_system_name_lang)
+
+        self.act_hide_hud = menu.addAction("隐藏浮层")
+        self.act_hide_hud.setCheckable(True)
+        self.act_hide_hud.setToolTip("一键彻底隐藏/显示星图左上与右上浮层卡片（也可直接点击浮层标题单独收起）")
+        self.act_hide_hud.toggled.connect(self._on_hide_hud_toggled)
+
+        menu.addSeparator()
+        ttl_row = QWidget(menu)
+        ttl_row.setProperty("surface", "menu")
+        ttl_layout = QHBoxLayout(ttl_row)
+        ttl_layout.setContentsMargins(18, 4, 18, 4)
+        ttl_layout.addWidget(QLabel("标记保留:"))
         self.spin_threat_ttl = QSpinBox()
         self.spin_threat_ttl.setRange(1, 60)
         self.spin_threat_ttl.setValue(5)
@@ -575,12 +637,15 @@ class MainWindow(QMainWindow):
         self.spin_threat_ttl.valueChanged.connect(
             lambda v: self.starmap_view.set_threat_ttl(v * 60)
         )
-        bar.addWidget(self.spin_threat_ttl)
+        ttl_layout.addWidget(self.spin_threat_ttl, 1)
+        ttl_action = QWidgetAction(menu)
+        ttl_action.setDefaultWidget(ttl_row)
+        menu.addAction(ttl_action)
 
-        btn_clear_marks = QPushButton("清除星图标记")
-        btn_clear_marks.clicked.connect(lambda: self.starmap_view.clear_threats())
-        bar.addWidget(btn_clear_marks)
-        return bar
+        self.act_clear_marks = menu.addAction("清除星图标记")
+        set_action_icon(self.act_clear_marks, "trash")
+        self.act_clear_marks.triggered.connect(lambda: self.starmap_view.clear_threats())
+        return menu
 
     def _build_intel_rules_tab(self) -> QWidget:
         scroll = QScrollArea()
@@ -622,7 +687,7 @@ class MainWindow(QMainWindow):
         ch_tip = QLabel(
             "勾选你要监控的联盟 Intel / 预警频道（支持同时勾选多个；若新加入频道，点「扫描可用频道」刷新）："
         )
-        ch_tip.setStyleSheet("color: #94a3b8;")
+        set_tone(ch_tip, "muted")
         log_layout.addWidget(ch_tip)
 
         self.channel_list = QListWidget()
@@ -784,12 +849,13 @@ class MainWindow(QMainWindow):
             "修改后点击右上角「保存并应用全部设置」即可永久生效。"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #94a3b8;")
+        set_tone(hint, "muted")
         layout.addWidget(hint)
 
-        # 0. Color theme & typography (unified soft-modern layout, live preview!)
-        theme_box = QGroupBox("界面色彩主题与字体（固定柔和现代布局 · 切换即实时预览）")
+        # 1. Appearance: theme, typography and name language (live preview)
+        theme_box = QGroupBox("外观（切换即实时预览）")
         tf = QFormLayout(theme_box)
+        tf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
 
         self.combo_ui_theme = QComboBox()
         for key, meta in THEME_PRESETS.items():
@@ -830,20 +896,24 @@ class MainWindow(QMainWindow):
         self.spin_ui_font_size.setValue(cfg.ui_font_size)
         self.spin_ui_font_size.valueChanged.connect(self._preview_visual_theme)
 
-        font_row.addWidget(QLabel("界面字体:"))
         font_row.addWidget(self.combo_ui_font)
-        font_row.addSpacing(10)
-        font_row.addWidget(QLabel("星系/数字:"))
-        font_row.addWidget(self.combo_code_font)
         font_row.addSpacing(10)
         font_row.addWidget(QLabel("字号:"))
         font_row.addWidget(self.spin_ui_font_size)
         font_row.addStretch()
-        tf.addRow("字体与字号：", font_row)
+        tf.addRow("界面字体：", font_row)
+        tf.addRow("星系/数字字体：", self.combo_code_font)
+
+        self.combo_name_lang = QComboBox()
+        self.combo_name_lang.addItem("中文优先（官中星系/星域名，如 吉他 · 伏尔戈）", "zh")
+        self.combo_name_lang.addItem("英文原名（如 Jita · The Forge）", "en")
+        self.combo_name_lang.setCurrentIndex(1 if cfg.system_name_lang == "en" else 0)
+        self.combo_name_lang.currentIndexChanged.connect(self._on_settings_name_lang_changed)
+        tf.addRow("星系/星域名称语言：", self.combo_name_lang)
         layout.addWidget(theme_box)
 
-        # 1. Window & startup behavior
-        win_box = QGroupBox("窗口关闭与启动默认行为")
+        # 2. Startup, close button & background reminders
+        win_box = QGroupBox("启动与后台提醒")
         wf = QFormLayout(win_box)
 
         self.chk_min_tray = QCheckBox("点击窗口右上角关闭 (×) 时最小化到系统托盘（不勾选则直接退出程序）")
@@ -869,22 +939,16 @@ class MainWindow(QMainWindow):
         wf.addRow("暂停提醒：", self.chk_pause_reminder)
         layout.addWidget(win_box)
 
-        # 2. Starmap defaults
-        map_box = QGroupBox("主界面星图默认偏好")
+        # 3. Starmap defaults
+        map_box = QGroupBox("星图")
         mf = QFormLayout(map_box)
+        mf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
 
         self.combo_def_map_mode = QComboBox()
         self.combo_def_map_mode.addItem("规整星域图（SMT / DOTLAN 方框风格）", "smt")
         self.combo_def_map_mode.addItem("周边星门图（原版 N 跳星门图）", "local")
         self.combo_def_map_mode.setCurrentIndex(1 if cfg.default_map_mode == "local" else 0)
         mf.addRow("默认星图视图：", self.combo_def_map_mode)
-
-        self.combo_name_lang = QComboBox()
-        self.combo_name_lang.addItem("中文优先（官中星系/星域名，如 吉他 · 伏尔戈）", "zh")
-        self.combo_name_lang.addItem("英文原名（如 Jita · The Forge）", "en")
-        self.combo_name_lang.setCurrentIndex(1 if cfg.system_name_lang == "en" else 0)
-        self.combo_name_lang.currentIndexChanged.connect(self._on_settings_name_lang_changed)
-        mf.addRow("星系/星域名称语言：", self.combo_name_lang)
 
         self.combo_def_region = QComboBox()
         self.combo_def_region.setMinimumWidth(220)
@@ -915,27 +979,24 @@ class MainWindow(QMainWindow):
         zoom_row.addSpacing(14)
         zoom_row.addWidget(QLabel("周边图默认视野:"))
         zoom_row.addWidget(self.spin_def_jump_range)
-        zoom_row.addSpacing(14)
-        zoom_row.addWidget(QLabel("威胁标记保留:"))
-        zoom_row.addWidget(self.spin_def_ttl)
         zoom_row.addStretch()
         mf.addRow("视野与缩放：", zoom_row)
+        mf.addRow("威胁标记保留：", self.spin_def_ttl)
 
-        hud_row = QHBoxLayout()
+        hud_row = QVBoxLayout()
         self.chk_show_hud_status = QCheckBox("默认展开左上「本方态势」卡片")
         self.chk_show_hud_status.setChecked(cfg.show_hud_status)
         self.chk_show_hud_threats = QCheckBox("默认展开右上「威胁雷达」卡片（不勾选则默认收起为小角标）")
         self.chk_show_hud_threats.setChecked(cfg.show_hud_threats)
         hud_row.addWidget(self.chk_show_hud_status)
-        hud_row.addSpacing(12)
         hud_row.addWidget(self.chk_show_hud_threats)
-        hud_row.addStretch()
         mf.addRow("星图浮层：", hud_row)
         layout.addWidget(map_box)
 
-        # 3. Default template for newly created Local watch zones
-        zone_box = QGroupBox("新增 Local 监控区的默认参数模板")
+        # 4. Default template for newly created Local watch zones
+        zone_box = QGroupBox("监控默认值（用于新增的 Local 监控区）")
         zf = QFormLayout(zone_box)
+        zf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
 
         self.combo_def_cap = QComboBox()
         self.combo_def_cap.addItem("桌面捕捉（按屏幕固定坐标 · mss）", "desktop")
@@ -959,8 +1020,8 @@ class MainWindow(QMainWindow):
         zf.addRow("默认识别参数：", ztune_row)
         layout.addWidget(zone_box)
 
-        # 4. Auto-update (GitHub Releases)
-        upd_box = QGroupBox("软件自动更新（GitHub Releases）")
+        # 5. Auto-update (GitHub Releases)
+        upd_box = QGroupBox("更新")
         uf = QFormLayout(upd_box)
 
         self.chk_auto_update = QCheckBox("启动时自动检查 GitHub 新版本并弹窗提示下载更新")
@@ -972,9 +1033,11 @@ class MainWindow(QMainWindow):
         self.edit_update_repo.setPlaceholderText("owner/repo，例如 Aliww2468/eve-sentinel")
         self.btn_check_update_now = QPushButton("立即检查更新")
         self.btn_check_update_now.clicked.connect(lambda: self._start_update_check(manual=True))
-        btn_open_ann = QPushButton("📢 更新公告栏")
+        btn_open_ann = QPushButton("更新公告栏")
+        set_icon(btn_open_ann, "megaphone")
         btn_open_ann.clicked.connect(self._open_announcement_dialog)
-        btn_local_upd = QPushButton("📂 本地安装包/补丁")
+        btn_local_upd = QPushButton("本地安装包/补丁")
+        set_icon(btn_local_upd, "folder")
         btn_local_upd.setToolTip("支持选择群里收到的增量补丁 (.zip，仅~200KB) 或全量安装包 (.exe) 一键升级")
         btn_local_upd.clicked.connect(self._upgrade_from_local_file)
         repo_row.addWidget(self.edit_update_repo, 1)
@@ -984,30 +1047,28 @@ class MainWindow(QMainWindow):
         uf.addRow("更新源仓库：", repo_row)
 
         self.lbl_update_status = QLabel(f"当前版本：v{__version__}（配置目录：{get_config_path().parent}）")
-        self.lbl_update_status.setStyleSheet("color: #94a3b8;")
+        set_tone(self.lbl_update_status, "muted")
         self.lbl_update_status.setWordWrap(True)
         uf.addRow("版本状态：", self.lbl_update_status)
         layout.addWidget(upd_box)
 
-        # 5. Utility actions
+        # Utility actions
         act_row = QHBoxLayout()
         btn_reset_def = QPushButton("恢复本页默认推荐值")
         btn_reset_def.clicked.connect(self._reset_general_defaults)
         btn_open_cfg = QPushButton("打开配置文件目录 (data/)")
         btn_open_cfg.clicked.connect(self._open_config_dir)
-        btn_replay_wiz = QPushButton("🧭 新手配置向导")
+        btn_replay_wiz = QPushButton("新手配置向导")
+        set_icon(btn_replay_wiz, "compass")
         btn_replay_wiz.clicked.connect(lambda: self._open_onboarding_wizard(manual=True))
-        btn_replay_tour = QPushButton("🔦 主界面高亮导览")
+        btn_replay_tour = QPushButton("主界面高亮导览")
+        set_icon(btn_replay_tour, "bulb")
         btn_replay_tour.clicked.connect(self._start_spotlight_tour)
-        btn_apply_now = QPushButton("立即保存并应用")
-        btn_apply_now.setProperty("accent", "primary")
-        btn_apply_now.clicked.connect(self._save_all_settings)
         act_row.addWidget(btn_reset_def)
         act_row.addWidget(btn_open_cfg)
         act_row.addWidget(btn_replay_wiz)
         act_row.addWidget(btn_replay_tour)
         act_row.addStretch()
-        act_row.addWidget(btn_apply_now)
         layout.addLayout(act_row)
 
         layout.addStretch()
@@ -1020,6 +1081,7 @@ class MainWindow(QMainWindow):
         act_show = QAction("显示主界面", self)
         act_show.triggered.connect(self._restore_from_tray)
         self.act_tray_toggle_run = QAction("暂停监控", self)
+        set_action_icon(self.act_tray_toggle_run, "pause")
         self.act_tray_toggle_run.triggered.connect(self._toggle_running)
         self.act_tray_guard = QAction("离席驻守（推送手机）", self)
         self.act_tray_guard.setCheckable(True)
@@ -1050,9 +1112,9 @@ class MainWindow(QMainWindow):
         self._controller.mods_changed.connect(self._sync_mod_tabs)
         self._controller.mod_hud_changed.connect(self._refresh_mod_hud)
 
-    def _scan_channels_to_list(self) -> None:
+    def _scan_channels_to_list(self, use_config_selection: bool = False) -> None:
         selected = set(c.lower() for c in self._get_checked_channels())
-        if not selected:
+        if use_config_selection or not selected:
             selected = set(c.lower() for c in self._controller.config.intel_channels)
 
         found = self._controller.discover_available_channels(self.edit_log_dir.text().strip())
@@ -1080,10 +1142,11 @@ class MainWindow(QMainWindow):
                 Qt.CheckState.Checked if ch.lower() in selected else Qt.CheckState.Unchecked
             )
             self.channel_list.addItem(item)
+        self._refresh_unsaved_hint()
 
         if not selected and ordered:
             self.statusBar().showMessage(
-                f"已扫描到 {len(ordered)} 个频道，请前往「联盟日志与声音规则」勾选你的联盟预警频道并保存"
+                f"已扫描到 {len(ordered)} 个频道，请前往「日志与声音」页勾选你的联盟预警频道并保存"
             )
 
     def _add_custom_channel(self) -> None:
@@ -1099,6 +1162,7 @@ class MainWindow(QMainWindow):
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(Qt.CheckState.Checked)
         self.channel_list.insertItem(0, item)
+        self._refresh_unsaved_hint()
         self.edit_custom_ch.clear()
 
     def _get_checked_channels(self) -> list[str]:
@@ -1111,13 +1175,14 @@ class MainWindow(QMainWindow):
 
     def _update_log_dir_status(self) -> None:
         level, msg, _ = diagnose_eve_chatlog_dir(self.edit_log_dir.text().strip())
-        styles = {
-            "ok": "color: #4ade80; font-weight: 600;",
-            "wrong_dir": "color: #f87171; font-weight: 600;",
-            "empty": "color: #fbbf24;",
-            "missing": "color: #f87171;",
+        tones = {
+            "ok": ("success", True),
+            "wrong_dir": ("danger", True),
+            "empty": ("warning", False),
+            "missing": ("danger", False),
         }
-        self.lbl_log_dir_status.setStyleSheet(styles.get(level, "color: #f87171;"))
+        tone, strong = tones.get(level, ("danger", False))
+        set_tone(self.lbl_log_dir_status, tone, strong=strong)
         self.lbl_log_dir_status.setText(msg)
 
     def _auto_detect_log_dir(self) -> None:
@@ -1209,24 +1274,79 @@ class MainWindow(QMainWindow):
             enabled_mods=self._controller.mod_manager.enabled_mod_ids(),
             tab_order=list(self._controller.config.tab_order),
             gamelog_dir=self._controller.config.gamelog_dir,
-            audio=AudioConfig(
-                enabled=self.chk_audio_en.isChecked(),
-                sound_enabled=self.chk_sound_en.isChecked(),
-                tts_enabled=self.chk_tts_en.isChecked(),
-                tts_rate=self.spin_tts_rate.value(),
-                tts_volume=self.spin_tts_vol.value(),
-                speak_medium=self.chk_speak_med.isChecked(),
-                custom_critical_wav=self.edit_crit_wav.text().strip(),
-                custom_high_wav=self.edit_high_wav.text().strip(),
-            ),
+            audio=self._collect_audio_config(),
             notifiers=self.notifiers_tab.collect_config(),
+        )
+
+    def _collect_audio_config(self) -> AudioConfig:
+        return AudioConfig(
+            enabled=self.chk_audio_en.isChecked(),
+            sound_enabled=self.chk_sound_en.isChecked(),
+            tts_enabled=self.chk_tts_en.isChecked(),
+            tts_rate=self.spin_tts_rate.value(),
+            tts_volume=self.spin_tts_vol.value(),
+            speak_medium=self.chk_speak_med.isChecked(),
+            custom_critical_wav=self.edit_crit_wav.text().strip(),
+            custom_high_wav=self.edit_high_wav.text().strip(),
         )
 
     def _save_all_settings(self) -> None:
         new_cfg = self._collect_full_config()
-        self._controller.apply_config(new_cfg, save=True)
+        try:
+            self._controller.apply_config(new_cfg, save=True)
+        except OSError as exc:
+            reason = f"配置没有写入，更改仍未保存：{exc}"
+            self.lbl_unsaved.setToolTip(reason)
+            self.statusBar().showMessage(reason)
+            QMessageBox.warning(self, "保存失败", reason)
+            return
         self._apply_general_prefs_to_runtime(new_cfg, apply_view_defaults=False)
         self._sync_hud_from_config()
+        self._mark_ui_saved()
+
+    def _save_config_fields(self, **changes: object) -> bool:
+        """Persist only the given fields, leaving unsaved edits on the settings pages alone."""
+        new_cfg = replace(self._controller.config, **changes)
+        try:
+            self._controller.apply_config(new_cfg, save=True)
+        except OSError as exc:
+            # Still take effect for this session; the next successful save writes it
+            self._controller.apply_config(new_cfg, save=False)
+            self.statusBar().showMessage(f"已在本次运行中生效，但配置写入失败：{exc}")
+            return False
+        return True
+
+    def _collect_ui_state(self) -> dict[str, object]:
+        """Everything the save button is responsible for, in a comparable form."""
+        state = self._collect_full_config().to_dict()
+        for key in AUTO_SAVED_CONFIG_KEYS:
+            state.pop(key, None)
+        # Rescanning may reorder the channel list without changing the selection
+        state["intel_channels"] = sorted(state["intel_channels"])
+        return state
+
+    def _connect_unsaved_tracking(self) -> None:
+        for tab in (self.general_settings_tab, self.intel_rules_tab, self.notifiers_tab):
+            for signal in (
+                *(w.toggled for w in tab.findChildren(QCheckBox)),
+                *(w.currentIndexChanged for w in tab.findChildren(QComboBox)),
+                *(w.valueChanged for w in tab.findChildren(QSpinBox)),
+                *(w.valueChanged for w in tab.findChildren(QDoubleSpinBox)),
+                *(w.textChanged for w in tab.findChildren(QLineEdit)),
+                *(w.textChanged for w in tab.findChildren(QPlainTextEdit)),
+            ):
+                signal.connect(self._refresh_unsaved_hint)
+        self.channel_list.itemChanged.connect(self._refresh_unsaved_hint)
+
+    def _mark_ui_saved(self) -> None:
+        # Compare against the widgets, not the file: out-of-range legacy values are clamped on load
+        self._saved_ui_state = self._collect_ui_state()
+        self.lbl_unsaved.setToolTip("")
+        self._refresh_unsaved_hint()
+
+    def _refresh_unsaved_hint(self, *_args: object) -> None:
+        if self._saved_ui_state is not None:
+            self.lbl_unsaved.setVisible(self._collect_ui_state() != self._saved_ui_state)
 
     def _apply_general_prefs_to_runtime(
         self, cfg: AppConfig, apply_view_defaults: bool = False
@@ -1252,20 +1372,14 @@ class MainWindow(QMainWindow):
         )
 
     def _alert_row_colors(self, severity: AlertSeverity) -> tuple[QColor, QColor]:
-        is_light = bool(get_theme_palette(self._active_theme)["is_light"])
-        if is_light:
-            return {
-                AlertSeverity.CRITICAL: (QColor("#fee2e2"), QColor("#991b1b")),
-                AlertSeverity.HIGH: (QColor("#ffedd5"), QColor("#9a3412")),
-                AlertSeverity.MEDIUM: (QColor("#fef9c3"), QColor("#854d0e")),
-                AlertSeverity.INFO: (QColor("#f8fafc"), QColor("#334155")),
-            }[severity]
-        return {
-            AlertSeverity.CRITICAL: (QColor("#450a0a"), QColor("#fecaca")),
-            AlertSeverity.HIGH: (QColor("#431407"), QColor("#fed7aa")),
-            AlertSeverity.MEDIUM: (QColor("#3b2f0b"), QColor("#fef08a")),
-            AlertSeverity.INFO: (QColor("#0f172a"), QColor("#cbd5e1")),
+        key = {
+            AlertSeverity.CRITICAL: "alert_critical",
+            AlertSeverity.HIGH: "alert_high",
+            AlertSeverity.MEDIUM: "alert_medium",
+            AlertSeverity.INFO: "alert_info",
         }[severity]
+        bg, fg = get_theme_palette(self._active_theme)[key]  # type: ignore[misc]
+        return QColor(bg), QColor(fg)
 
     def _apply_visual_theme(
         self, theme: str, ui_font: str, code_font: str, font_size: int
@@ -1273,30 +1387,24 @@ class MainWindow(QMainWindow):
         resolved = normalize_theme_key(theme)
         self._active_theme = resolved
         pal = get_theme_palette(resolved)
-        is_light = bool(pal["is_light"])
 
         smooth_font = make_smooth_font(ui_font, font_size)
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.setFont(smooth_font)
+            # Rich-text links are not reachable from QSS
+            qpal = app_inst.palette()
+            qpal.setColor(QPalette.ColorRole.Link, QColor(str(pal["info"])))
+            qpal.setColor(QPalette.ColorRole.LinkVisited, QColor(str(pal["info"])))
+            app_inst.setPalette(qpal)
         self.setFont(smooth_font)
 
         self.setStyleSheet(build_stylesheet(theme=resolved, ui_font=ui_font, font_size=font_size))
         self.starmap_view.set_visual_theme(
             theme=resolved, ui_font=ui_font, code_font=code_font, font_size=font_size
         )
-        muted_col = str(pal["text_muted"])
-        self.lbl_starmap_info.setStyleSheet(f"color: {muted_col}; font-weight: 600;")
-        if self._latest_release is None:
-            self.btn_status_update.setStyleSheet(
-                f"color: {muted_col}; padding: 2px 8px; border: none;"
-            )
-        else:
-            upd_col = "#15803d" if is_light else "#4ade80"
-            self.btn_status_update.setStyleSheet(
-                f"color: {upd_col}; font-weight: 700; padding: 2px 8px; border: none;"
-            )
         self._apply_run_badge_style(self._controller.is_running)
+        self._refresh_icons()
 
         row_h = max(28, int(font_size * 2.45))
         self.alert_table.verticalHeader().setDefaultSectionSize(row_h)
@@ -1315,16 +1423,22 @@ class MainWindow(QMainWindow):
                     if col in (0, 3):
                         it.setFont(table_code_font)
 
+    def _refresh_icons(self) -> None:
+        # The tray menu has no parent and keeps the system look, so it is passed separately
+        menus = (self.tray.contextMenu(),) if hasattr(self, "tray") else ()
+        refresh_icons(self, theme=self._active_theme, menus=menus)
+
     def _toggle_system_name_lang(self) -> None:
         nxt = "en" if self.starmap_view.name_lang == "zh" else "zh"
         self._apply_system_name_lang(nxt, sync_settings_combo=True)
         # Persist immediately so switching from the starmap toolbar survives restart
-        new_cfg = self._collect_full_config()
-        new_cfg.system_name_lang = nxt
-        self._controller.apply_config(new_cfg, save=True)
-        self.statusBar().showMessage(
-            "已切换为中文星系/星域名显示" if nxt == "zh" else "已切换为英文星系/星域名显示"
-        )
+        if self._save_config_fields(system_name_lang=nxt):
+            if self._saved_ui_state is not None:
+                self._saved_ui_state["system_name_lang"] = nxt
+            self.statusBar().showMessage(
+                "已切换为中文星系/星域名显示" if nxt == "zh" else "已切换为英文星系/星域名显示"
+            )
+        self._refresh_unsaved_hint()
 
     def _on_settings_name_lang_changed(self) -> None:
         lang = str(self.combo_name_lang.currentData() or "zh")
@@ -1345,7 +1459,7 @@ class MainWindow(QMainWindow):
     def _apply_system_name_lang(self, lang: str, sync_settings_combo: bool = True) -> None:
         target = "en" if str(lang or "zh").lower() == "en" else "zh"
         self.starmap_view.set_name_lang(target)
-        self.btn_name_lang.setText("中/英: 中文" if target == "zh" else "中/英: EN")
+        self.act_name_lang.setText("中/英: 中文" if target == "zh" else "中/英: EN")
         if sync_settings_combo and hasattr(self, "combo_name_lang"):
             self.combo_name_lang.blockSignals(True)
             self.combo_name_lang.setCurrentIndex(1 if target == "en" else 0)
@@ -1380,7 +1494,6 @@ class MainWindow(QMainWindow):
 
     def _on_hide_hud_toggled(self, hidden: bool) -> None:
         self.starmap_view.set_hud_hidden_all(hidden)
-        self.btn_hide_hud.setText("显示浮层" if hidden else "隐藏浮层")
 
     def _reset_general_defaults(self) -> None:
         defaults = AppConfig()
@@ -1388,6 +1501,7 @@ class MainWindow(QMainWindow):
         self.chk_auto_start.setChecked(defaults.auto_start_monitoring)
         self.chk_def_guard.setChecked(defaults.default_guard_mode)
         self.chk_tray_toast.setChecked(defaults.show_tray_toast)
+        self.chk_pause_reminder.setChecked(defaults.pause_reminder_enabled)
         self.chk_auto_update.setChecked(defaults.auto_check_updates)
         self.edit_update_repo.setText(defaults.update_repo)
         self.combo_def_map_mode.setCurrentIndex(1 if defaults.default_map_mode == "local" else 0)
@@ -1407,7 +1521,7 @@ class MainWindow(QMainWindow):
         self.combo_def_cap.setCurrentIndex(1 if defaults.default_capture_mode == "window" else 0)
         self.spin_def_offset.setValue(defaults.default_self_neutral_offset)
         self.spin_def_confirm.setValue(defaults.default_confirm_frames)
-        self.statusBar().showMessage("已恢复通用设置默认值（点击「保存并应用」写入配置）")
+        self.statusBar().showMessage("已恢复「设置」页默认值（点击右上角「保存并应用全部设置」写入配置）")
 
     def _open_config_dir(self) -> None:
         cfg_dir = get_config_path().parent
@@ -1424,7 +1538,7 @@ class MainWindow(QMainWindow):
             else self._controller.config.update_repo
         ) or "Aliww2468/eve-sentinel"
         if manual:
-            self.lbl_update_status.setStyleSheet("color: #38bdf8;")
+            set_tone(self.lbl_update_status, "info")
             self.lbl_update_status.setText("正在检查 GitHub 新版本...")
             self.statusBar().showMessage("正在检查 GitHub 新版本...")
 
@@ -1438,7 +1552,7 @@ class MainWindow(QMainWindow):
         self._checking_update = False
         if not result.ok:
             if manual:
-                self.lbl_update_status.setStyleSheet("color: #f87171;")
+                set_tone(self.lbl_update_status, "danger")
                 self.lbl_update_status.setText(result.message)
                 QMessageBox.warning(self, "检查更新失败", result.message)
             return
@@ -1446,11 +1560,11 @@ class MainWindow(QMainWindow):
         if result.has_update and result.release is not None:
             rel = result.release
             self._latest_release = rel
-            self.btn_status_update.setText(f"✦ 发现新版本 v{rel.version}（点击更新）")
-            self.btn_status_update.setStyleSheet(
-                "color: #4ade80; font-weight: 700; padding: 2px 8px; border: none; font-size: 12px;"
-            )
-            self.lbl_update_status.setStyleSheet("color: #4ade80; font-weight: 600;")
+            self.btn_status_update.setText(f"发现新版本 v{rel.version}（点击更新）")
+            self.btn_status_update.setProperty("accent", "status-new")
+            repolish(self.btn_status_update)
+            set_icon(self.btn_status_update, "download")
+            set_tone(self.lbl_update_status, "success", strong=True)
             self.lbl_update_status.setText(result.message)
             skipped = self._controller.config.skipped_update_version
             if manual or (skipped != rel.version):
@@ -1463,16 +1577,14 @@ class MainWindow(QMainWindow):
                 )
                 dlg.exec()
         else:
-            self.lbl_update_status.setStyleSheet("color: #4ade80;")
+            set_tone(self.lbl_update_status, "success")
             self.lbl_update_status.setText(result.message)
             if manual:
                 QMessageBox.information(self, "检查更新", result.message)
 
     def _skip_update_version(self, ver: str) -> None:
-        cfg = self._collect_full_config()
-        cfg.skipped_update_version = ver
-        self._controller.apply_config(cfg, save=True)
-        self.statusBar().showMessage(f"已跳过 v{ver} 的自动更新提醒")
+        if self._save_config_fields(skipped_update_version=ver):
+            self.statusBar().showMessage(f"已跳过 v{ver} 的自动更新提醒")
 
     def _start_silent_announcement_fetch(self) -> None:
         repo = (
@@ -1499,17 +1611,17 @@ class MainWindow(QMainWindow):
             and feed.fingerprint != self._controller.config.last_read_announcement_id
             and (feed.releases or feed.pinned_markdown.strip())
         )
-        self.btn_announcements.setText("📢 公告栏 · 新" if has_unread else "📢 公告栏")
-        self.btn_announcements.setProperty("accent", "guard" if has_unread else "")
-        self.btn_announcements.style().unpolish(self.btn_announcements)
-        self.btn_announcements.style().polish(self.btn_announcements)
+        self.act_announcements.setText("公告栏 · 新" if has_unread else "公告栏")
+        # Mirror the badge on the visible button, since the entry itself sits inside its menu
+        self.btn_more.setText("更多 · 新" if has_unread else "更多")
+        self.btn_more.setProperty("accent", "guard" if has_unread else "")
+        self.btn_more.style().unpolish(self.btn_more)
+        self.btn_more.style().polish(self.btn_more)
 
     def _mark_announcement_read(self, feed: AnnouncementFeed) -> None:
         self._announcement_feed = feed
         if feed.fingerprint and feed.fingerprint != self._controller.config.last_read_announcement_id:
-            cfg = self._collect_full_config()
-            cfg.last_read_announcement_id = feed.fingerprint
-            self._controller.apply_config(cfg, save=True)
+            self._save_config_fields(last_read_announcement_id=feed.fingerprint)
         self._update_announcement_badge()
 
     def _open_upgrade_for_release(self, rel: ReleaseInfo) -> None:
@@ -1590,7 +1702,7 @@ class MainWindow(QMainWindow):
         step_hooks = [
             (
                 lambda: self.tabs.setCurrentWidget(self.dashboard_tab),
-                lambda: [r for r in (self._rect_of_widget(self.btn_onboarding),) if r is not None],
+                lambda: [r for r in (self._rect_of_widget(self.btn_more),) if r is not None],
             ),
             (
                 lambda: self.tabs.setCurrentWidget(self.intel_rules_tab),
@@ -1635,11 +1747,19 @@ class MainWindow(QMainWindow):
     def _sync_ui_after_onboarding(self) -> None:
         cfg = self._controller.config
         self.edit_log_dir.setText(cfg.log_dir)
-        self._scan_channels_to_list()
+        self._scan_channels_to_list(use_config_selection=True)
         self.spin_jumps_high.setValue(cfg.alert_jumps_high)
         self.vision_tab.set_zones(cfg.local_zones)
         self.notifiers_tab.sync_from_config(cfg.notifiers)
         self._sync_hud_from_config()
+        # The wizard saved exactly these; edits to other settings are still pending
+        if self._saved_ui_state is not None:
+            state = self._collect_ui_state()
+            for key in ("log_dir", "intel_channels", "alert_jumps_high"):
+                self._saved_ui_state[key] = state[key]
+            for key in ("bark", "ntfy"):
+                self._saved_ui_state["notifiers"][key] = state["notifiers"][key]
+        self._refresh_unsaved_hint()
 
     def _start_spotlight_tour(self) -> None:
         if self._wizard_overlay is not None:
@@ -1670,11 +1790,12 @@ class MainWindow(QMainWindow):
                 before_show=ensure_dash,
             ),
             TourStep(
-                target_getter=lambda: [self.btn_sim_intel, self.btn_sim_local],
-                title="③ 一键模拟演练（含红色「模拟本地进敌」）",
+                target_getter=lambda: self.btn_more,
+                title="③ 一键模拟演练（在「更多」菜单里）",
                 description=(
-                    "这里照亮的两个按钮分别是「模拟联盟预警」和红色「模拟本地进敌」。\n"
-                    "配好后直接点红色按钮，立刻测试警报声、星图红闪和手机推送！想临时安静可点左侧「静音声音」。"
+                    "点开「更多」，里面有「模拟联盟预警」和「模拟本地进敌」两项。\n"
+                    "配好后点「模拟本地进敌」，立刻测试警报声和星图红闪；先开启驻守还能测试手机推送。"
+                    "想临时安静可点左侧「静音声音」。"
                 ),
                 before_show=ensure_dash,
             ),
@@ -1682,17 +1803,17 @@ class MainWindow(QMainWindow):
                 target_getter=lambda: self.tabs.tabBar(),
                 title="④ 顶部 6 大功能页签",
                 description=(
-                    "随时切换各功能页：多开 Local 框选识别、联盟频道与声音规则、"
-                    "手机与 IM 推送中心、主题配色/通用设置，以及 Mod 扩展中心。"
+                    "随时切换：星图、本地识别（多开 Local 框选）、日志与声音（联盟频道和警报规则）、"
+                    "推送（手机与 IM）、设置（主题与默认值）、扩展（Mod）。悬停可看完整名称。"
                 ),
                 before_show=ensure_dash,
             ),
             TourStep(
-                target_getter=lambda: [self.btn_announcements, self.btn_onboarding],
-                title="⑤ 公告栏与新手引导",
+                target_getter=lambda: self.btn_more,
+                title="⑤ 公告栏与新手引导（也在「更多」里）",
                 description=(
-                    "「公告栏」可看每次版本更新内容；点旁边的「新手引导」可随时"
-                    "重新运行 4 步配置向导或再次观看本导览。"
+                    "点开「更多」：「公告栏」可看每次版本更新内容，有新公告时按钮会显示「更多 · 新」；"
+                    "「新手引导」可随时重新运行 4 步配置向导或再次观看本导览。"
                 ),
                 before_show=ensure_dash,
             ),
@@ -1752,7 +1873,9 @@ class MainWindow(QMainWindow):
                 tab_w.setProperty("_tab_key", f"mod:{mid}")
                 self._mod_tabs[mid] = tab_w
                 self._mod_tab_instances[mid] = rec.instance
-                self.tabs.addTab(tab_w, f"🧩 {rec.manifest.name}")
+                self._add_main_tab(
+                    tab_w, "puzzle", short_mod_name(rec.manifest.name), rec.manifest.name
+                )
 
         for gone_id in [mid for mid in self._mod_tabs if mid not in active_ids]:
             w = self._mod_tabs.pop(gone_id)
@@ -1844,26 +1967,34 @@ class MainWindow(QMainWindow):
         guard = self._controller.is_guard_mode
         if not guard:
             suffix = f"（已备妥 {'、'.join(enabled_push)}）" if enabled_push else "（尚未配置渠道）"
-            self.lbl_notify_receipt.setStyleSheet("color: #94a3b8;")
+            set_tone(self.lbl_notify_receipt, "muted")
             self.lbl_notify_receipt.setText(f"手机推送状态：在席模式 · 未开驻守不推手机{suffix}")
-            self.starmap_view.set_notify_line(f"📱 驻守未开：在电脑前不推手机{suffix}", "#94a3b8")
+            self.starmap_view.set_notify_line(f"📱 驻守未开：在电脑前不推手机{suffix}", "muted")
         elif enabled_push:
             ch = "、".join(enabled_push)
-            self.lbl_notify_receipt.setStyleSheet("color: #fbbf24; font-weight: 600;")
+            set_tone(self.lbl_notify_receipt, "warning", strong=True)
             self.lbl_notify_receipt.setText(f"手机推送状态：● 驻守值守中 · 已激活 {ch}")
-            self.starmap_view.set_notify_line(f"📱 驻守推送已激活：{ch}", "#4ade80")
+            self.starmap_view.set_notify_line(f"📱 驻守推送已激活：{ch}", "success")
         else:
-            self.lbl_notify_receipt.setStyleSheet("color: #f87171; font-weight: 600;")
+            set_tone(self.lbl_notify_receipt, "danger", strong=True)
             self.lbl_notify_receipt.setText("手机推送状态：⚠ 已开启驻守，但尚未启用任何推送渠道！")
-            self.starmap_view.set_notify_line("⚠ 已开驻守，但尚未启用任何手机推送渠道！", "#f87171")
+            self.starmap_view.set_notify_line("⚠ 已开驻守，但尚未启用任何手机推送渠道！", "danger")
 
-    def _on_zones_changed(self, _zones: list) -> None:
+    def _on_zones_changed(self, zones: list) -> None:
         # Auto-apply vision zone changes immediately so box picking takes effect right away
-        self._save_all_settings()
+        self._save_config_fields(local_zones=zones)
+        self._sync_hud_from_config()
 
     def _test_audio_live(self) -> None:
-        self._save_all_settings()
-        self._controller.test_audio()
+        audio = self._collect_audio_config()
+        if self._controller.audio.is_muted():
+            message = "当前已静音，没有播放测试声音；请先恢复声音"
+        elif not audio.enabled or not (audio.sound_enabled or audio.tts_enabled):
+            message = "声音提醒已关闭，没有播放测试声音；请先勾选对应开关"
+        else:
+            self._controller.test_audio(config=audio)
+            message = "正在按当前界面设置试听（不会保存设置）"
+        self.statusBar().showMessage(message)
 
     def _toggle_running(self) -> None:
         if self._controller.is_running:
@@ -1872,15 +2003,8 @@ class MainWindow(QMainWindow):
             self._controller.start_monitoring()
 
     def _apply_run_badge_style(self, running: bool) -> None:
-        is_light = bool(get_theme_palette(self._active_theme)["is_light"])
-        if running:
-            bg, fg, bd = ("#dcfce7", "#166534", "#16a34a") if is_light else ("#0f1512", "#69c98c", "#1b4d30")
-        else:
-            bg, fg, bd = ("#fef3c7", "#92400e", "#d97706") if is_light else ("#1a140d", "#d9b061", "#63481c")
-        self.lbl_run_badge.setStyleSheet(
-            f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
-            "border-radius: 12px; padding: 4px 12px; font-weight: 700;"
-        )
+        self.lbl_run_badge.setProperty("badge", "run" if running else "paused")
+        repolish(self.lbl_run_badge)
 
     def _resume_monitoring(self) -> None:
         if not self._controller.is_running:
@@ -1895,7 +2019,7 @@ class MainWindow(QMainWindow):
         hours, mins = divmod(mins, 60)
         dur = f"{hours} 时 {mins:02d} 分 {secs:02d} 秒" if hours else f"{mins:02d} 分 {secs:02d} 秒"
         self.lbl_paused_banner.setText(
-            f"⚠ 监控已暂停（已暂停 {dur}）— 当前不会检测红名、联盟报点与本地视觉进敌！"
+            f"监控已暂停（已暂停 {dur}）— 当前不会检测红名、联盟报点与本地视觉进敌！"
         )
         cfg = self._controller.config
         if cfg.pause_reminder_enabled:
@@ -1910,9 +2034,11 @@ class MainWindow(QMainWindow):
                 )
 
     def _on_running_changed(self, running: bool) -> None:
-        self.lbl_run_badge.setText("● 监控运行中" if running else "○ 监控已暂停")
+        self.lbl_run_badge.setText("监控运行中" if running else "监控已暂停")
+        self.lbl_run_badge.set_icon("dot" if running else "pause")
         self._apply_run_badge_style(running)
         self.btn_toggle_run.setText("暂停监控" if running else "启动监控")
+        set_icon(self.btn_toggle_run, "pause" if running else "play")
         self.paused_banner.setVisible(not running)
         self.setWindowTitle(
             self._base_window_title if running else f"【监控已暂停】{self._base_window_title}"
@@ -1925,7 +2051,9 @@ class MainWindow(QMainWindow):
                 "EVE-Sentinel 欧服双通道预警" if running else "EVE-Sentinel（⚠ 监控已暂停！）"
             )
         if hasattr(self, "act_tray_toggle_run"):
-            self.act_tray_toggle_run.setText("暂停监控" if running else "▶ 恢复监控")
+            self.act_tray_toggle_run.setText("暂停监控" if running else "恢复监控")
+            set_action_icon(self.act_tray_toggle_run, "pause" if running else "play")
+            self._refresh_icons()
         if running:
             self._paused_timer.stop()
             self._paused_since = None
@@ -1940,7 +2068,11 @@ class MainWindow(QMainWindow):
 
     def _on_mute_toggled(self, muted: bool) -> None:
         self._controller.set_muted(muted)
-        self.btn_mute.setText("已静音 (点击恢复)" if muted else "静音声音")
+        self.btn_mute.setText("已静音" if muted else "静音声音")
+        self.btn_mute.setToolTip(
+            "电脑端声音已静音，点击恢复" if muted else "点击关闭电脑端警报音与语音播报"
+        )
+        set_icon(self.btn_mute, "speaker-off" if muted else "speaker")
         self.starmap_view.set_muted(muted)
 
     def _on_guard_toggled(self, enabled: bool) -> None:
@@ -1950,10 +2082,11 @@ class MainWindow(QMainWindow):
         self.btn_guard.blockSignals(True)
         self.btn_guard.setChecked(enabled)
         self.btn_guard.blockSignals(False)
-        self.btn_guard.setText("● 驻守中 (手机推送开启)" if enabled else "○ 开启驻守 (推手机)")
+        self.btn_guard.setText("驻守中 (手机推送开启)" if enabled else "开启驻守 (推手机)")
         self.btn_guard.setProperty("accent", "guard" if enabled else "")
         self.btn_guard.style().unpolish(self.btn_guard)
         self.btn_guard.style().polish(self.btn_guard)
+        set_icon(self.btn_guard, "phone-active" if enabled else "phone")
         self.act_tray_guard.blockSignals(True)
         self.act_tray_guard.setChecked(enabled)
         self.act_tray_guard.blockSignals(False)
@@ -1998,10 +2131,10 @@ class MainWindow(QMainWindow):
                 continue
             s = self._vision_latest.get(z.id)
             if not s:
-                lines.append((f"◉ {z.name}：等待首帧截图…", "#94a3b8"))
+                lines.append((f"◉ {z.name}：等待首帧截图…", "muted"))
                 continue
             if s.error:
-                lines.append((f"◉ {z.name}：错误 {s.error}", "#f87171"))
+                lines.append((f"◉ {z.name}：错误 {s.error}", "danger"))
                 continue
             cnt_txt = f"人数 {s.header_count}" if s.header_count is not None else "人数 --"
             eff_neutral = max(0, s.neutral_rows - max(0, z.self_neutral_offset))
@@ -2014,7 +2147,7 @@ class MainWindow(QMainWindow):
             lines.append((
                 f"{mark} {z.name}：{cnt_txt} · 红 {s.red_rows} / 橙 {s.orange_rows} / "
                 f"白 {eff_neutral} / 友 {s.friendly_rows}",
-                "#f87171" if danger else "#4ade80",
+                "danger" if danger else "success",
             ))
         self.starmap_view.set_vision_lines(lines)
 
@@ -2084,13 +2217,13 @@ class MainWindow(QMainWindow):
 
     def _on_notify_result(self, res: NotifyResult) -> None:
         if res.ok:
-            self.lbl_notify_receipt.setStyleSheet("color: #4ade80;")
+            set_tone(self.lbl_notify_receipt, "success")
             self.lbl_notify_receipt.setText(f"最近手机推送：✓ {res.provider} ({res.detail})")
-            self.starmap_view.set_notify_line(f"📱 推送 ✓ {res.provider}：{res.detail}", "#4ade80")
+            self.starmap_view.set_notify_line(f"📱 推送 ✓ {res.provider}：{res.detail}", "success")
         else:
-            self.lbl_notify_receipt.setStyleSheet("color: #f87171;")
+            set_tone(self.lbl_notify_receipt, "danger")
             self.lbl_notify_receipt.setText(f"最近手机推送：✗ {res.provider} ({res.detail})")
-            self.starmap_view.set_notify_line(f"📱 推送 ✗ {res.provider}：{res.detail}", "#f87171")
+            self.starmap_view.set_notify_line(f"📱 推送 ✗ {res.provider}：{res.detail}", "danger")
 
     def _on_map_search_activated(self, text: str) -> None:
         raw = (text or "").strip()
