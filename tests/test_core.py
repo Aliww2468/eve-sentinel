@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from pathlib import Path
 import time
 
@@ -359,6 +360,10 @@ def test_chatlog_watcher_dir_mtime_optimization_detects_new_files(tmp_path) -> N
         "\ufeff[ 2026.12.18 12:00:05 ] Scout > TDP-T3* Sabre\n"
     )
     f_intel.write_text(header, encoding="utf-16")
+    # Windows NTFS updates directory mtime on ~15.6ms ticks; bump mtime_ns if same tick
+    st = tmp_path.stat()
+    if st.st_mtime_ns <= watcher._last_dir_mtime_ns:
+        os.utime(tmp_path, ns=(st.st_atime_ns, watcher._last_dir_mtime_ns + 1_000_000))
     watcher._scan_files(initial=False, seek_new_intel_to_end=False)
     watcher._poll_tracked_files()
     assert len(received) == 1
