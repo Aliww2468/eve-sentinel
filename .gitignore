@@ -8,6 +8,7 @@ data/mod_configs/
 data/crash.log
 data/sounds/*.wav
 .agents/
+.claude/
 build/
 dist/
 release/
